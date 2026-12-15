@@ -173,42 +173,39 @@ static __always_inline int emit_retry(struct xdp_md *ctx,
     if (odcid_len > ESHIELD_MAX_CID_LEN || client_scid_len > ESHIELD_MAX_CID_LEN)
         return XDP_DROP;
 
-    /* Build Retry Pseudo-Packet in scratch buffer:
-     * [odcid_len (1B) | odcid (0..20B) | retry_hdr (7B + scid_len + 16B) | token (37B)]
-     * Max size: 1 + 20 + 7 + 20 + 16 + 37 = 101 bytes. */
+    /* Build Retry packet directly in retry_buf (max 80B) and Retry Pseudo-Packet
+     * in pseudo (max 101B) so we can copy retry_buf with a fixed memcpy. */
     __u8 pseudo[128];
+    __u8 retry_buf[80];
     __builtin_memset(pseudo, 0, sizeof(pseudo));
-    __u32 p = 0;
+    __builtin_memset(retry_buf, 0, sizeof(retry_buf));
 
+    __u32 p = 0;
     pseudo[p++] = odcid_len;
     for (int i = 0; i < ESHIELD_MAX_CID_LEN; i++) {
         if (i < odcid_len && p < sizeof(pseudo))
             pseudo[p++] = odcid[i];
     }
 
-    __u32 retry_start = p;
+    __u32 r = 0;
     /* Retry Long Header: 1 (Form=1, Fixed=1, Type=3=Retry, Unused=0) -> 0xf0 */
-    if (p + 5 >= sizeof(pseudo))
-        return XDP_DROP;
-    pseudo[p++] = 0xf0;
-    pseudo[p++] = 0x00;
-    pseudo[p++] = 0x00;
-    pseudo[p++] = 0x00;
-    pseudo[p++] = 0x01; /* QUIC v1 */
+    retry_buf[r++] = 0xf0;
+    retry_buf[r++] = 0x00;
+    retry_buf[r++] = 0x00;
+    retry_buf[r++] = 0x00;
+    retry_buf[r++] = 0x01; /* QUIC v1 */
 
     /* Retry DCID = client's SCID */
-    if (p >= sizeof(pseudo))
-        return XDP_DROP;
-    pseudo[p++] = client_scid_len;
+    retry_buf[r++] = client_scid_len;
     for (int i = 0; i < ESHIELD_MAX_CID_LEN; i++) {
-        if (i < client_scid_len && p < sizeof(pseudo))
-            pseudo[p++] = client_scid[i];
+        if (i < client_scid_len && r < sizeof(retry_buf))
+            retry_buf[r++] = client_scid[i];
     }
 
     /* Retry SCID = authenticated 16-byte eShield CID */
-    if (p + 1 + ESHIELD_CID_LEN > sizeof(pseudo))
+    if (r + 1 + ESHIELD_CID_LEN > sizeof(retry_buf))
         return XDP_DROP;
-    pseudo[p++] = ESHIELD_CID_LEN;
+    retry_buf[r++] = ESHIELD_CID_LEN;
 
     struct eshield_cid scid = {
         .server_id = cfg->server_id,
@@ -223,11 +220,11 @@ static __always_inline int emit_retry(struct xdp_md *ctx,
     scid.nonce[4] = (__u8)r1;
     scid.nonce[5] = (__u8)(r1 >> 8);
     scid.mac = cid_mac(keys->k0, keys->k1, &scid);
-    __builtin_memcpy(&pseudo[p], &scid, sizeof(scid));
-    p += sizeof(scid);
+    __builtin_memcpy(&retry_buf[r], &scid, sizeof(scid));
+    r += sizeof(scid);
 
     /* Retry Token (37 bytes) */
-    if (p + sizeof(struct eshield_token) > sizeof(pseudo))
+    if (r + sizeof(struct eshield_token) > sizeof(retry_buf))
         return XDP_DROP;
     struct eshield_token tok = {
         .epoch = cur_epoch,
@@ -239,8 +236,13 @@ static __always_inline int emit_retry(struct xdp_md *ctx,
             tok.odcid[i] = odcid[i];
     }
     tok.mac = token_mac(keys->k0, keys->k1, &tok);
-    __builtin_memcpy(&pseudo[p], &tok, sizeof(tok));
-    p += sizeof(tok);
+    __builtin_memcpy(&retry_buf[r], &tok, sizeof(tok));
+    r += sizeof(tok);
+
+    if (p + r > sizeof(pseudo))
+        return XDP_DROP;
+    __builtin_memcpy(&pseudo[p], retry_buf, sizeof(retry_buf));
+    p += r;
 
     __u8 tag[ESHIELD_RETRY_TAG_LEN];
     if (bpf_xdp_quic_retry_tag(pseudo, p, tag, sizeof(tag))) {
@@ -248,7 +250,7 @@ static __always_inline int emit_retry(struct xdp_md *ctx,
         return XDP_PASS;
     }
 
-    __u32 retry_body_len = p - retry_start;
+    __u32 retry_body_len = r;
     __u64 new_udp_payload = (__u64)retry_body_len + ESHIELD_RETRY_TAG_LEN;
     __u64 new_pkt_len = sizeof(struct ethhdr) + sizeof(struct iphdr) +
                         sizeof(struct udphdr) + new_udp_payload;
@@ -262,7 +264,8 @@ static __always_inline int emit_retry(struct xdp_md *ctx,
 
     data = (void *)(long)ctx->data;
     data_end = (void *)(long)ctx->data_end;
-    if ((__u8 *)data + (new_pkt_len & 0xffULL) > (__u8 *)data_end)
+    if ((__u8 *)data + sizeof(struct ethhdr) + sizeof(struct iphdr) +
+        sizeof(struct udphdr) + sizeof(retry_buf) + ESHIELD_RETRY_TAG_LEN > (__u8 *)data_end)
         return XDP_DROP;
 
     struct ethhdr *eth = data;
@@ -289,28 +292,27 @@ static __always_inline int emit_retry(struct xdp_md *ctx,
     udp->len = bpf_htons((__u16)(sizeof(*udp) + new_udp_payload));
     udp->check = 0; /* Valid in IPv4 UDP (RFC 768) */
 
-    if (retry_start + retry_body_len > sizeof(pseudo))
-        return XDP_DROP;
-    for (int i = 0; i < 104; i++) {
-        if (i < (int)retry_body_len && (retry_start + i) < sizeof(pseudo))
-            payload[i] = pseudo[retry_start + i];
-    }
-    if (retry_body_len + ESHIELD_RETRY_TAG_LEN <= new_udp_payload) {
-        __builtin_memcpy(payload + retry_body_len, tag, ESHIELD_RETRY_TAG_LEN);
+    __builtin_memcpy(payload, retry_buf, sizeof(retry_buf));
+    if (retry_body_len <= sizeof(retry_buf)) {
+        __u8 *tag_dst = payload + retry_body_len;
+        if (tag_dst + ESHIELD_RETRY_TAG_LEN <= (__u8 *)data_end)
+            __builtin_memcpy(tag_dst, tag, ESHIELD_RETRY_TAG_LEN);
     }
 
     st->retry_tx++;
     return XDP_TX;
 }
 
-static __always_inline void reactive_ml_step(const struct eshield_config *cfg,
-                                             struct eshield_stats *st,
-                                             __u64 now_ns, __u32 seg_len,
-                                             __u8 is_initial, __u8 is_short,
-                                             __u8 dcid_len, __u8 scid_len)
+static __noinline void reactive_ml_step(const struct eshield_config *cfg,
+                                        struct eshield_stats *st,
+                                        __u64 now_ns, __u32 seg_len, __u32 meta)
 {
-    if (!cfg->on_demand)
+    if (!cfg || !st || !cfg->on_demand)
         return;
+    __u8 is_initial = (__u8)((meta >> 24) & 1U);
+    __u8 is_short = (__u8)((meta >> 16) & 1U);
+    __u8 dcid_len = (__u8)((meta >> 8) & 0xffU);
+    __u8 scid_len = (__u8)(meta & 0xffU);
 
     if (st->win_pkts == 0)
         st->win_start_ns = now_ns;
@@ -440,7 +442,7 @@ int eshield_quic_xdp(struct xdp_md *ctx)
 
     __u8 b0 = quic[0];
     if (!(b0 & 0x80U)) {
-        reactive_ml_step(cfg, st, now_ns, udp_len, 0, 1, 0, 0);
+        reactive_ml_step(cfg, st, now_ns, udp_len, (1U << 16));
         return handle_short_header(cfg, keys, st, quic, data_end);
     }
 
@@ -506,7 +508,8 @@ int eshield_quic_xdp(struct xdp_md *ctx)
         return XDP_DROP;
     }
 
-    reactive_ml_step(cfg, st, now_ns, udp_len, 1, 0, dcid_len, scid_len);
+    reactive_ml_step(cfg, st, now_ns, udp_len,
+                     (1U << 24) | ((__u32)dcid_len << 8) | (__u32)scid_len);
 
     if (cfg->on_demand && st->state == ESHIELD_STATE_OFF)
         return XDP_PASS;
