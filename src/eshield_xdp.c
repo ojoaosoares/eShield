@@ -41,6 +41,19 @@ struct {
     __type(value, __u32);
 } active_key_slot SEC(".maps");
 
+struct global_state {
+    __u32 state;
+    __u32 pad;
+    __u64 last_active_ns;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct global_state);
+} global_state_map SEC(".maps");
+
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
     __uint(max_entries, 1);
@@ -160,6 +173,15 @@ static __always_inline const struct eshield_keys *get_keys(void)
     return bpf_map_lookup_elem(&keys_map, &idx);
 }
 
+static __always_inline __u32 get_eff_state(const struct eshield_stats *st)
+{
+    __u32 zero = 0;
+    struct global_state *gs = bpf_map_lookup_elem(&global_state_map, &zero);
+    if (gs && gs->state > st->state)
+        return gs->state;
+    return st->state;
+}
+
 static __always_inline int handle_short_header(const struct eshield_config *cfg,
                                                const struct eshield_keys *keys,
                                                struct eshield_stats *st,
@@ -167,7 +189,7 @@ static __always_inline int handle_short_header(const struct eshield_config *cfg,
 {
     if (!cfg->enforce_cid)
         return XDP_PASS;
-    if (cfg->on_demand && st->state == ESHIELD_STATE_OFF)
+    if (cfg->on_demand && get_eff_state(st) == ESHIELD_STATE_OFF)
         return XDP_PASS;
 
     if ((void *)(quic + 1 + ESHIELD_CID_LEN) > data_end) {
@@ -384,19 +406,33 @@ static __always_inline void ml_extract_features(const struct eshield_config *cfg
 static __always_inline void ml_finish_window(struct eshield_stats *st, int pred,
                                              __u64 now_ns)
 {
+    __u32 zero = 0;
+    struct global_state *gs = bpf_map_lookup_elem(&global_state_map, &zero);
+
     if (pred) {
         if (st->state == ESHIELD_STATE_OFF && st->first_active_ns == 0)
             st->first_active_ns = now_ns;
         st->state = ESHIELD_STATE_ACTIVE;
         st->drain_cnt = ESHIELD_DRAIN_WINS;
+        if (gs && (gs->state != ESHIELD_STATE_ACTIVE ||
+                   (now_ns - gs->last_active_ns) > 5000000ULL)) {
+            gs->state = ESHIELD_STATE_ACTIVE;
+            gs->last_active_ns = now_ns;
+        }
     } else if (st->state == ESHIELD_STATE_ACTIVE) {
         st->state = ESHIELD_STATE_DRAINING;
         st->drain_cnt = ESHIELD_DRAIN_WINS;
+        if (gs && gs->state == ESHIELD_STATE_ACTIVE &&
+            (now_ns - gs->last_active_ns) > 100000000ULL)
+            gs->state = ESHIELD_STATE_DRAINING;
     } else if (st->state == ESHIELD_STATE_DRAINING) {
         if (st->drain_cnt > 1)
             st->drain_cnt--;
         else
             st->state = ESHIELD_STATE_OFF;
+        if (gs && gs->state == ESHIELD_STATE_DRAINING &&
+            (now_ns - gs->last_active_ns) > 250000000ULL)
+            gs->state = ESHIELD_STATE_OFF;
     }
 
     st->win_pkts = 0;
@@ -630,14 +666,15 @@ int eshield_quic_xdp(struct xdp_md *ctx)
     reactive_ml_step(ctx, cfg, st, now_ns, udp_len,
                      (1U << 24) | ((__u32)dcid_len << 8) | (__u32)scid_len);
 
-    if (cfg->on_demand && st->state == ESHIELD_STATE_OFF)
+    __u32 eff_state = cfg->on_demand ? get_eff_state(st) : ESHIELD_STATE_ACTIVE;
+    if (cfg->on_demand && eff_state == ESHIELD_STATE_OFF)
         return XDP_PASS;
 
     __u32 cur_epoch = (__u32)(now_ns >> ESHIELD_EPOCH_SHIFT);
 
     if (token_len == 0) {
         /* In DRAINING, stop issuing new Retries so benign clients pay 0 RTT. */
-        if (cfg->on_demand && st->state == ESHIELD_STATE_DRAINING)
+        if (cfg->on_demand && eff_state == ESHIELD_STATE_DRAINING)
             return XDP_PASS;
         struct eshield_retry_scratch *rs = bpf_map_lookup_elem(&retry_scratch_map, &zero);
         if (!rs)

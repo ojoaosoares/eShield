@@ -13,138 +13,22 @@ struct eshield_nn_scratch {
 
 static __always_inline int eshield_dt_predict_xdp(const __s64 f[ESHIELD_DT_NFEAT])
 {
-    if (f[19] <= 93500LL) {
-        if (f[6] <= 268877968000LL) {
-            if (f[1] <= 20500LL) {
-                if (f[0] <= 20500LL) {
-                    if (f[7] <= 246985812LL) {
-                        if (f[0] <= 2500LL) {
-                            return 0;
-                        } else {
-                            return 0;
-                        }
-                    } else {
-                        return 1;
-                    }
+    if (f[7] <= 50117852LL) {
+        if (f[12] <= 36000LL) {
+            if (f[0] <= 16232LL) {
+                if (f[5] <= 78002472LL) {
+                    return 0;
                 } else {
-                    if (f[5] <= 1040000LL) {
-                        if (f[1] <= 500LL) {
-                            return 1;
-                        } else {
-                            return 1;
-                        }
-                    } else {
-                        if (f[16] <= 1146500LL) {
-                            return 0;
-                        } else {
-                            return 0;
-                        }
-                    }
+                    return 1;
                 }
             } else {
-                if (f[18] <= 1088000LL) {
-                    if (f[16] <= 73500LL) {
-                        if (f[5] <= 72500LL) {
-                            return 1;
-                        } else {
-                            return 0;
-                        }
-                    } else {
-                        if (f[19] <= 90500LL) {
-                            return 1;
-                        } else {
-                            return 1;
-                        }
-                    }
-                } else {
-                    return 0;
-                }
+                return 1;
             }
         } else {
-            if (f[7] <= 2572811438LL) {
-                return 1;
-            } else {
-                if (f[18] <= 192500LL) {
-                    return 1;
-                } else {
-                    if (f[6] <= 7337934848000LL) {
-                        if (f[5] <= 6979000LL) {
-                            return 0;
-                        } else {
-                            return 0;
-                        }
-                    } else {
-                        return 1;
-                    }
-                }
-            }
+            return 1;
         }
     } else {
-        if (f[18] <= 1024500LL) {
-            if (f[17] <= 272500LL) {
-                if (f[1] <= 1500LL) {
-                    if (f[19] <= 240500LL) {
-                        if (f[18] <= 164500LL) {
-                            return 1;
-                        } else {
-                            return 1;
-                        }
-                    } else {
-                        if (f[5] <= 251500LL) {
-                            return 0;
-                        } else {
-                            return 1;
-                        }
-                    }
-                } else {
-                    if (f[5] <= 248500LL) {
-                        if (f[0] <= 101500LL) {
-                            return 1;
-                        } else {
-                            return 1;
-                        }
-                    } else {
-                        if (f[18] <= 249500LL) {
-                            return 0;
-                        } else {
-                            return 1;
-                        }
-                    }
-                }
-            } else {
-                if (f[16] <= 350500LL) {
-                    if (f[0] <= 201500LL) {
-                        if (f[19] <= 349500LL) {
-                            return 1;
-                        } else {
-                            return 1;
-                        }
-                    } else {
-                        if (f[10] <= 500LL) {
-                            return 1;
-                        } else {
-                            return 1;
-                        }
-                    }
-                } else {
-                    if (f[1] <= 1500LL) {
-                        if (f[17] <= 395500LL) {
-                            return 1;
-                        } else {
-                            return 1;
-                        }
-                    } else {
-                        if (f[1] <= 110500LL) {
-                            return 1;
-                        } else {
-                            return 1;
-                        }
-                    }
-                }
-            }
-        } else {
-            return 0;
-        }
+        return 1;
     }
 }
 
