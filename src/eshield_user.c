@@ -176,6 +176,9 @@ int main(int argc, char **argv)
     __u32 zero = 0;
     bpf_map_update_elem(bpf_map__fd(skel->maps.config_map), &zero, &cfg, BPF_ANY);
 
+    int ml_fd = bpf_program__fd(skel->progs.eshield_ml_tail);
+    bpf_map_update_elem(bpf_map__fd(skel->maps.tail_progs), &zero, &ml_fd, BPF_ANY);
+
     struct eshield_keys keys = {
         .rot_epoch = 0,
         .active_bloom = 0,

@@ -49,6 +49,13 @@ struct {
 } stats_map SEC(".maps");
 
 struct {
+    __uint(type, BPF_MAP_TYPE_PROG_ARRAY);
+    __uint(max_entries, 2);
+    __type(key, __u32);
+    __type(value, __u32);
+} tail_progs SEC(".maps");
+
+struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, ESHIELD_BLOOM_WORDS);
     __type(key, __u32);
@@ -303,50 +310,23 @@ static __always_inline int emit_retry(struct xdp_md *ctx,
     return XDP_TX;
 }
 
-static __noinline void reactive_ml_step(const struct eshield_config *cfg,
-                                        struct eshield_stats *st,
-                                        __u64 now_ns, __u32 seg_len, __u32 meta)
+/* Slow-path tail call (slot 0): runs integer DecisionTree on sampled window. */
+SEC("xdp")
+int eshield_ml_tail(struct xdp_md *ctx)
 {
-    if (!cfg || !st || !cfg->on_demand)
-        return;
-    __u8 is_initial = (__u8)((meta >> 24) & 1U);
-    __u8 is_short = (__u8)((meta >> 16) & 1U);
-    __u8 dcid_len = (__u8)((meta >> 8) & 0xffU);
-    __u8 scid_len = (__u8)(meta & 0xffU);
+    (void)ctx;
+    __u32 zero = 0;
+    struct eshield_config *cfg = bpf_map_lookup_elem(&config_map, &zero);
+    struct eshield_stats *st = bpf_map_lookup_elem(&stats_map, &zero);
+    if (!cfg || !st)
+        return XDP_PASS;
 
-    if (st->win_pkts == 0)
-        st->win_start_ns = now_ns;
-    st->win_pkts++;
-
-    /* Sample 1 in 8 packets at high rate to avoid per-packet telemetry overhead. */
-    if ((st->win_pkts & ESHIELD_SAMPLE_MASK) == 0) {
-        st->win_samples++;
-        st->win_bytes += seg_len;
-        if (seg_len > st->win_max_seg)
-            st->win_max_seg = seg_len;
-        if (st->win_min_seg == 0 || seg_len < st->win_min_seg)
-            st->win_min_seg = seg_len;
-        if (is_initial) {
-            st->win_initial++;
-            st->win_hdr_bytes += 7U + dcid_len + scid_len;
-            st->win_dcid_sum += dcid_len;
-            st->win_scid_sum += scid_len;
-            st->win_cid_cnt++;
-        } else if (is_short) {
-            st->win_short++;
-            st->win_hdr_bytes += 1U + ESHIELD_CID_LEN;
-        }
-    }
-
-    if (st->win_pkts < ESHIELD_WIN_PKTS)
-        return;
-
+    __u64 now_ns = bpf_ktime_get_ns();
     __u64 dt_ns = now_ns - st->win_start_ns;
     if (dt_ns == 0)
         dt_ns = 1;
 
     int pred = 0;
-    /* Rate gate: skip ML inference entirely when packet rate is low. */
     if (dt_ns <= cfg->rate_thresh_ns && st->win_samples > 0) {
         __u64 samp = st->win_samples;
         __u64 pps = ((__u64)st->win_pkts * 1000000000ULL) / dt_ns;
@@ -403,6 +383,47 @@ static __noinline void reactive_ml_step(const struct eshield_config *cfg,
     st->win_dcid_sum = 0;
     st->win_scid_sum = 0;
     st->win_cid_cnt = 0;
+    return XDP_PASS;
+}
+
+static __always_inline void reactive_ml_step(struct xdp_md *ctx,
+                                             const struct eshield_config *cfg,
+                                             struct eshield_stats *st,
+                                             __u64 now_ns, __u32 seg_len, __u32 meta)
+{
+    if (!cfg || !st || !cfg->on_demand)
+        return;
+    __u8 is_initial = (__u8)((meta >> 24) & 1U);
+    __u8 is_short = (__u8)((meta >> 16) & 1U);
+    __u8 dcid_len = (__u8)((meta >> 8) & 0xffU);
+    __u8 scid_len = (__u8)(meta & 0xffU);
+
+    if (st->win_pkts == 0)
+        st->win_start_ns = now_ns;
+    st->win_pkts++;
+
+    /* Sample 1 in 8 packets at high rate to avoid per-packet telemetry overhead. */
+    if ((st->win_pkts & ESHIELD_SAMPLE_MASK) == 0) {
+        st->win_samples++;
+        st->win_bytes += seg_len;
+        if (seg_len > st->win_max_seg)
+            st->win_max_seg = seg_len;
+        if (st->win_min_seg == 0 || seg_len < st->win_min_seg)
+            st->win_min_seg = seg_len;
+        if (is_initial) {
+            st->win_initial++;
+            st->win_hdr_bytes += 7U + dcid_len + scid_len;
+            st->win_dcid_sum += dcid_len;
+            st->win_scid_sum += scid_len;
+            st->win_cid_cnt++;
+        } else if (is_short) {
+            st->win_short++;
+            st->win_hdr_bytes += 1U + ESHIELD_CID_LEN;
+        }
+    }
+
+    if (st->win_pkts >= ESHIELD_WIN_PKTS)
+        bpf_tail_call(ctx, &tail_progs, 0);
 }
 
 SEC("xdp")
@@ -442,7 +463,7 @@ int eshield_quic_xdp(struct xdp_md *ctx)
 
     __u8 b0 = quic[0];
     if (!(b0 & 0x80U)) {
-        reactive_ml_step(cfg, st, now_ns, udp_len, (1U << 16));
+        reactive_ml_step(ctx, cfg, st, now_ns, udp_len, (1U << 16));
         return handle_short_header(cfg, keys, st, quic, data_end);
     }
 
@@ -508,7 +529,7 @@ int eshield_quic_xdp(struct xdp_md *ctx)
         return XDP_DROP;
     }
 
-    reactive_ml_step(cfg, st, now_ns, udp_len,
+    reactive_ml_step(ctx, cfg, st, now_ns, udp_len,
                      (1U << 24) | ((__u32)dcid_len << 8) | (__u32)scid_len);
 
     if (cfg->on_demand && st->state == ESHIELD_STATE_OFF)
