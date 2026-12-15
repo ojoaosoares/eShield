@@ -462,26 +462,34 @@ int eshield_quic_xdp(struct xdp_md *ctx)
         return XDP_DROP;
 
     __u8 *p = quic + 6;
-    if ((void *)(p + dcid_len + 1) > data_end)
-        return XDP_DROP;
-
     __u8 odcid[ESHIELD_MAX_CID_LEN] = {};
+    #pragma unroll
     for (int i = 0; i < ESHIELD_MAX_CID_LEN; i++) {
-        if (i < dcid_len)
-            odcid[i] = p[i];
+        if (i < dcid_len) {
+            if ((void *)(p + 1) > data_end)
+                return XDP_DROP;
+            odcid[i] = *p++;
+        }
     }
-    p += dcid_len;
 
+    if ((void *)(p + 1) > data_end)
+        return XDP_DROP;
     __u8 scid_len = *p++;
-    if (scid_len > ESHIELD_MAX_CID_LEN || (void *)(p + scid_len + 1) > data_end)
+    if (scid_len > ESHIELD_MAX_CID_LEN)
         return XDP_DROP;
 
     __u8 client_scid[ESHIELD_MAX_CID_LEN] = {};
+    #pragma unroll
     for (int i = 0; i < ESHIELD_MAX_CID_LEN; i++) {
-        if (i < scid_len)
-            client_scid[i] = p[i];
+        if (i < scid_len) {
+            if ((void *)(p + 1) > data_end)
+                return XDP_DROP;
+            client_scid[i] = *p++;
+        }
     }
-    p += scid_len;
+
+    if ((void *)(p + 1) > data_end)
+        return XDP_DROP;
 
     /* Parse VLQ Token Length */
     __u8 tv0 = *p++;
