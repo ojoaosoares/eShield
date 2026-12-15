@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# Fast CloudLab evaluation campaign for eShield (3 reps x 15s).
+# Nodes:
+#   server:   amd209 (10.10.1.3)
+#   attacker: amd217 (10.10.1.11)
+#   clients:  amd240 (10.10.1.10), amd212 (10.10.1.12)
+set -euo pipefail
+
+mkdir -p results
+CSV="results/cloudlab_campaign.csv"
+SERVER="amd209"
+ATTACKER="amd217"
+CLIENTS="amd240 amd212"
+SRV_IP="10.10.1.3"
+PORT=853
+REPS=3
+DUR=15
+
+if [ ! -f "$CSV" ]; then
+  echo "exp,defense,model,attack,cores,rep,client_qps,atk_pps,cpu_pct,state,ml_evals,ml_avg_ns,retry_tx,token_valid,token_invalid,token_replay,short_dropped" > "$CSV"
+fi
+
+deploy_all() {
+  echo "=== Deploying eShield to $SERVER and flood_quic to $ATTACKER ==="
+  ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
+    "rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && make kmod && make -j\$(nproc) && sudo rmmod eshield_crypto 2>/dev/null || true; sudo insmod kmod/eshield_crypto.ko"
+  ssh -o ConnectTimeout=20 "jsoares@${ATTACKER}.utah.cloudlab.us" \
+    "rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && gcc -O2 -pthread tests/flood_quic.c -o bin/flood_quic"
+}
+
+setup_knot_doq() {
+  local mode="$1" # udp or afxdp
+  ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" "sudo bash -s" <<EOF
+cat >/etc/knot/knot.conf <<KCFG
+server:
+    rundir: "/run/knot"
+    user: knot:knot
+    listen-quic: ${SRV_IP}@${PORT}
+$( [ "$mode" = "afxdp" ] && echo "    xdp:
+      listen: ${SRV_IP}@${PORT}
+      quic: on" )
+
+zone:
+  - domain: example.com
+    storage: "/var/lib/knot"
+    file: "example.com.zone"
+KCFG
+if [ ! -f /var/lib/knot/example.com.zone ]; then
+  cat >/var/lib/knot/example.com.zone <<ZONE
+\$ORIGIN example.com.
+\$TTL 3600
+@ IN SOA ns1.example.com. admin.example.com. 1 3600 600 86400 300
+@ IN NS ns1.example.com.
+ns1 IN A ${SRV_IP}
+www IN A ${SRV_IP}
+ZONE
+  chown knot:knot /var/lib/knot/example.com.zone
+fi
+systemctl restart knot
+EOF
+}
+
+run_point() {
+  local exp="$1" def="$2" model="$3" atk="$4" cores="$5" rep="$6"
+  local iface
+  iface=$(ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
+    "ip -o -4 addr show | awk '/${SRV_IP}/{print \$2; exit}'")
+
+  # Set server RSS queues
+  ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
+    "sudo ethtool -L $iface combined $cores 2>/dev/null || true; sudo killall eshield 2>/dev/null || true"
+
+  # Attach eShield if defense is eshield_*
+  if [[ "$def" == eshield_* ]]; then
+    local flags="--port $PORT --enforce-cid"
+    if [ "$def" = "eshield_on_demand" ]; then
+      flags="$flags --on-demand --model $model --rate-pps 5000"
+    fi
+    ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
+      "cd ~/eShield && sudo nohup ./bin/eshield $iface $flags </dev/null >/tmp/es.log 2>&1 & sleep 1"
+  fi
+
+  # Start CPU sampler on server
+  ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
+    "awk '/^cpu /{print \$2+\$3+\$4+\$5+\$6+\$7+\$8, \$5+\$6}' /proc/stat > /tmp/cpu0"
+
+  # Start attacker if atk != none
+  local atk_tmp
+  atk_tmp=$(mktemp)
+  if [ "$atk" != "none" ]; then
+    ssh -o ConnectTimeout=20 "jsoares@${ATTACKER}.utah.cloudlab.us" \
+      "cd ~/eShield && ./bin/flood_quic $SRV_IP $PORT $atk $DUR 8" > "$atk_tmp" &
+  fi
+
+  # Run benign DoQ clients (kxdpgun over QUIC)
+  local cli_tmp
+  cli_tmp=$(mktemp)
+  for h in $CLIENTS; do
+    ssh -o ConnectTimeout=20 "jsoares@${h}.utah.cloudlab.us" \
+      "echo 'www.example.com A' > /tmp/q.txt && sudo kxdpgun -t $DUR -Q 5000 -m quic -p $PORT -i /tmp/q.txt $SRV_IP 2>&1 | awk '/total queries:/{q=\$3} /answered:/{a=\$2} END{printf \"%.1f\n\", (a+0)/$DUR}'" >> "$cli_tmp" &
+  done
+  wait
+
+  local qps atk_pps cpu_pct es_stats
+  qps=$(awk '{s+=$1} END{printf "%.1f", s+0}' "$cli_tmp")
+  atk_pps=$(awk -F'pps=' 'NF>1{print $2+0}' "$atk_tmp" 2>/dev/null || echo 0)
+  [ -z "$atk_pps" ] && atk_pps=0
+  rm -f "$cli_tmp" "$atk_tmp"
+
+  cpu_pct=$(ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
+    "read t0 i0 < /tmp/cpu0; read _ u n s i io irq sirq _ < /proc/stat; t1=\$((u+n+s+i+io+irq+sirq)); i1=\$((i+io)); dt=\$((t1-t0)); di=\$((i1-i0)); if [ \$dt -gt 0 ]; then awk \"BEGIN{printf \\\"%.2f\\\", 100.0*(\$dt-\$di)/\$dt}\"; else echo 0; fi")
+
+  if [[ "$def" == eshield_* ]]; then
+    es_stats=$(ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
+      "sudo killall -INT eshield 2>/dev/null || true; sleep 0.5; grep '\[eShield stats\]' /tmp/es.log | tail -n 1 | awk '{for(i=1;i<=NF;i++){split(\$i,a,\"=\"); m[a[1]]=a[2]}} END{printf \"%s,%s,%s,%s,%s,%s,%s,%s\", m[\"state\"],m[\"ml_evals\"],m[\"ml_avg_ns\"],m[\"retry_tx\"],m[\"token_valid\"],m[\"token_invalid\"],m[\"token_replay\"],m[\"short_dropped\"]}'")
+  else
+    es_stats="N/A,0,0,0,0,0,0,0"
+  fi
+
+  echo "$exp,$def,$model,$atk,$cores,$rep,$qps,$atk_pps,$cpu_pct,$es_stats" >> "$CSV"
+}
+
+deploy_all
+
+# E1 & E2: Knot UDP vs Knot AF_XDP vs eShield always-on vs eShield on-demand
+setup_knot_doq udp
+for R in $(seq 1 $REPS); do
+  for A in none initial bad-token short; do
+    run_point "E1_E2" "knot_udp" "none" "$A" "16" "$R"
+    run_point "E1_E2" "eshield_always_on" "none" "$A" "16" "$R"
+    run_point "E1_E2" "eshield_on_demand" "dt" "$A" "16" "$R"
+  done
+done
+
+setup_knot_doq afxdp
+for R in $(seq 1 $REPS); do
+  for A in none initial bad-token short; do
+    run_point "E1_E2_afxdp" "knot_afxdp" "none" "$A" "16" "$R"
+  done
+done
+
+# E4: Model comparison under attack (dt vs rf vs nn)
+setup_knot_doq udp
+for M in dt rf nn; do
+  for R in $(seq 1 $REPS); do
+    run_point "E4_models" "eshield_on_demand" "$M" "initial" "16" "$R"
+  done
+done
+
+# E5: Multicore kfunc scaling (1, 2, 4, 8, 16)
+for C in 1 2 4 8 16; do
+  for R in $(seq 1 $REPS); do
+    run_point "E5_scaling" "eshield_always_on" "none" "initial" "$C" "$R"
+  done
+done
+
+echo "Campaign complete -> $CSV"

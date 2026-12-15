@@ -55,6 +55,8 @@ struct eshield_stats {
     __u64 short_dropped;
     __u64 crypto_fail;
     __u64 ml_evals;
+    __u64 ml_ns;
+    __u64 first_active_ns;
     /* Per-CPU reactive ML window (zero userspace timer) */
     __u64 win_start_ns;
     __u32 win_pkts;

@@ -373,9 +373,12 @@ static __always_inline void ml_extract_features(const struct eshield_config *cfg
     f[20] = (cfg->udp_port == 443) ? 1000LL : 0LL;
 }
 
-static __always_inline void ml_finish_window(struct eshield_stats *st, int pred)
+static __always_inline void ml_finish_window(struct eshield_stats *st, int pred,
+                                             __u64 now_ns)
 {
     if (pred) {
+        if (st->state == ESHIELD_STATE_OFF && st->first_active_ns == 0)
+            st->first_active_ns = now_ns;
         st->state = ESHIELD_STATE_ACTIVE;
         st->drain_cnt = ESHIELD_DRAIN_WINS;
     } else if (st->state == ESHIELD_STATE_ACTIVE) {
@@ -419,10 +422,12 @@ int PROG_NAME(struct xdp_md *ctx) \
     if (dt_ns <= cfg->rate_thresh_ns && st->win_samples > 0) { \
         __s64 f[ESHIELD_DT_NFEAT] = {}; \
         ml_extract_features(cfg, st, dt_ns, f); \
-        st->ml_evals++; \
+        __u64 t0 = bpf_ktime_get_ns(); \
         pred = PREDICT_FN(f); \
+        st->ml_ns += bpf_ktime_get_ns() - t0; \
+        st->ml_evals++; \
     } \
-    ml_finish_window(st, pred); \
+    ml_finish_window(st, pred, now_ns); \
     return XDP_PASS; \
 }
 
@@ -446,10 +451,12 @@ int eshield_ml_nn_tail(struct xdp_md *ctx)
     int pred = 0;
     if (dt_ns <= cfg->rate_thresh_ns && st->win_samples > 0) {
         ml_extract_features(cfg, st, dt_ns, sc->f);
-        st->ml_evals++;
+        __u64 t0 = bpf_ktime_get_ns();
         pred = eshield_nn_predict_xdp(sc->f, sc);
+        st->ml_ns += bpf_ktime_get_ns() - t0;
+        st->ml_evals++;
     }
-    ml_finish_window(st, pred);
+    ml_finish_window(st, pred, now_ns);
     return XDP_PASS;
 }
 

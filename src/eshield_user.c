@@ -84,6 +84,10 @@ static void print_stats(int map_fd)
             tot.short_dropped += vals[i].short_dropped;
             tot.crypto_fail   += vals[i].crypto_fail;
             tot.ml_evals      += vals[i].ml_evals;
+            tot.ml_ns         += vals[i].ml_ns;
+            if (vals[i].first_active_ns &&
+                (tot.first_active_ns == 0 || vals[i].first_active_ns < tot.first_active_ns))
+                tot.first_active_ns = vals[i].first_active_ns;
             if (vals[i].state == ESHIELD_STATE_ACTIVE)
                 max_state = ESHIELD_STATE_ACTIVE;
             else if (vals[i].state == ESHIELD_STATE_DRAINING && max_state == ESHIELD_STATE_OFF)
@@ -93,12 +97,15 @@ static void print_stats(int map_fd)
 
     const char *sname = max_state == ESHIELD_STATE_ACTIVE ? "ACTIVE" :
                         (max_state == ESHIELD_STATE_DRAINING ? "DRAINING" : "OFF");
+    double ml_avg_ns = tot.ml_evals ? (double)tot.ml_ns / (double)tot.ml_evals : 0.0;
 
-    printf("[eShield stats] state=%s ml_evals=%llu initial_rx=%llu retry_tx=%llu "
-           "token_valid=%llu token_invalid=%llu token_replay=%llu "
-           "short_valid=%llu short_dropped=%llu crypto_fail=%llu\n",
+    printf("[eShield stats] state=%s ml_evals=%llu ml_avg_ns=%.1f first_active_ns=%llu "
+           "initial_rx=%llu retry_tx=%llu token_valid=%llu token_invalid=%llu "
+           "token_replay=%llu short_valid=%llu short_dropped=%llu crypto_fail=%llu\n",
            sname,
            (unsigned long long)tot.ml_evals,
+           ml_avg_ns,
+           (unsigned long long)tot.first_active_ns,
            (unsigned long long)tot.initial_rx,
            (unsigned long long)tot.retry_tx,
            (unsigned long long)tot.token_valid,
