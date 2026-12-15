@@ -259,17 +259,15 @@ static struct quic_conn *create_conn(const ngtcp2_pkt_hd *hd,
     params.max_idle_timeout = 10 * NGTCP2_SECONDS;
 
     /* Cooperative eShield Retry Token ODCID extraction! */
-    if (hd->tokenlen == sizeof(struct eshield_token)) {
-        const struct eshield_token *tok = (const struct eshield_token *)hd->token;
+    if (hd->token.len == sizeof(struct eshield_token)) {
+        const struct eshield_token *tok = (const struct eshield_token *)hd->token.base;
         if (tok->odcid_len <= NGTCP2_MAX_CIDLEN) {
             ngtcp2_cid_init(&params.original_dcid, tok->odcid, tok->odcid_len);
-            params.original_dcid_present = 1;
             params.retry_scid = hd->dcid;
             params.retry_scid_present = 1;
         }
     } else {
         params.original_dcid = hd->dcid;
-        params.original_dcid_present = 1;
     }
 
     ngtcp2_path path = {
