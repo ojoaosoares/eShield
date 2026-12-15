@@ -25,7 +25,7 @@ deploy_all() {
   ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
     "rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && make kmod && make -j\$(nproc) && sudo rmmod eshield_crypto 2>/dev/null || true; sudo insmod kmod/eshield_crypto.ko"
   ssh -o ConnectTimeout=20 "jsoares@${ATTACKER}.utah.cloudlab.us" \
-    "rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && gcc -O2 -pthread tests/flood_quic.c -o bin/flood_quic"
+    "rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && mkdir -p bin && gcc -O2 -pthread tests/flood_quic.c -o bin/flood_quic"
 }
 
 setup_knot_doq() {
@@ -97,7 +97,7 @@ run_point() {
   cli_tmp=$(mktemp)
   for h in $CLIENTS; do
     ssh -o ConnectTimeout=20 "jsoares@${h}.utah.cloudlab.us" \
-      "echo 'www.example.com A' > /tmp/q.txt && sudo kxdpgun -t $DUR -Q 5000 -m quic -p $PORT -i /tmp/q.txt $SRV_IP 2>&1 | awk '/total queries:/{q=\$3} /answered:/{a=\$2} END{printf \"%.1f\n\", (a+0)/$DUR}'" >> "$cli_tmp" &
+      "echo 'www.example.com A' > /tmp/q.txt && sudo kxdpgun -t $DUR -Q 5000 -U -p $PORT -i /tmp/q.txt $SRV_IP 2>&1 | awk '/total queries:/{q=\$3} /answered:/{a=\$2} END{printf \"%.1f\n\", (a+0)/$DUR}'" >> "$cli_tmp" &
   done
   wait
 
