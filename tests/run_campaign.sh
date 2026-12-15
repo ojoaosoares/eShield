@@ -26,7 +26,7 @@ fi
 deploy_all() {
   echo "=== Deploying eShield + doq_server + afxdp_retry_proxy + quiche to $SERVER, $ATTACKER, $CLIENTS ==="
   ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
-    "sudo killall eshield doq_server afxdp_retry_proxy quiche-server 2>/dev/null || true; iface=\$(ip -o -4 addr show | awk '/${SRV_IP}/{print \$2; exit}'); [ -n \"\$iface\" ] && sudo ip link set \$iface xdp off 2>/dev/null || true; sudo rm -rf /tmp/eshield_run && sudo mkdir -p /tmp/eshield_run && sudo chmod 777 /tmp/eshield_run; rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && make kmod && make -j\$(nproc) && gcc -O2 -Wall -Wextra -pthread backend/doq_server.c -o bin/doq_server -lngtcp2 -lngtcp2_crypto_gnutls -lgnutls && gcc -O2 -Wall -Wextra -pthread tests/doq_bench.c -o bin/doq_bench -lngtcp2 -lngtcp2_crypto_gnutls -lgnutls && openssl ecparam -name prime256v1 -genkey -noout -out /tmp/eshield_run/doq_key.pem && openssl req -new -x509 -key /tmp/eshield_run/doq_key.pem -out /tmp/eshield_run/doq_cert.pem -days 365 -subj '/CN=${SRV_IP}' 2>/dev/null && sudo rmmod eshield_crypto 2>/dev/null || true; if [ ! -d /sys/module/eshield_crypto ]; then sudo insmod kmod/eshield_crypto.ko; fi; if [ ! -x ~/TurboRetry/server/receiver/quiche/quiche/target/release/h3_bench ]; then bash ~/eShield/scripts/setup_quiche.sh; fi"
+    "sudo killall eshield doq_server afxdp_retry_proxy quiche-server knotd 2>/dev/null || true; iface=\$(ip -o -4 addr show | awk '/${SRV_IP}/{print \$2; exit}'); [ -n \"\$iface\" ] && sudo ip link set \$iface xdp off 2>/dev/null || true; sudo rm -rf /tmp/eshield_run && sudo mkdir -p /tmp/eshield_run /run/knot /usr/local/var/lib/knot && sudo chmod 777 /tmp/eshield_run && sudo chown -R knot:knot /run/knot /usr/local/var/lib/knot; rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && make kmod && make -j\$(nproc) && gcc -O2 -Wall -Wextra -pthread backend/doq_server.c -o bin/doq_server -lngtcp2 -lngtcp2_crypto_gnutls -lgnutls && gcc -O2 -Wall -Wextra -pthread tests/doq_bench.c -o bin/doq_bench -lngtcp2 -lngtcp2_crypto_gnutls -lgnutls && openssl ecparam -name prime256v1 -genkey -noout -out /tmp/eshield_run/doq_key.pem && openssl req -new -x509 -key /tmp/eshield_run/doq_key.pem -out /tmp/eshield_run/doq_cert.pem -days 365 -subj '/CN=${SRV_IP}' 2>/dev/null && sudo rmmod eshield_crypto 2>/dev/null || true; if [ ! -d /sys/module/eshield_crypto ]; then sudo insmod kmod/eshield_crypto.ko; fi; if [ ! -x ~/TurboRetry/server/receiver/quiche/quiche/target/release/h3_bench ]; then bash ~/eShield/scripts/setup_quiche.sh; fi; if [ ! -x ~/knot-dns/src/knotd ]; then bash ~/eShield/scripts/setup_knot.sh; fi"
   ssh -o ConnectTimeout=20 "jsoares@${ATTACKER}.utah.cloudlab.us" \
     "rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && mkdir -p bin && gcc -O2 -pthread tests/flood_quic.c -o bin/flood_quic"
   for h in $CLIENTS; do
@@ -89,6 +89,9 @@ run_point() {
     [ "$def" = "quiche_no_retry" ] && qflags="--no-retry"
     ssh $SSH_OPTS "jsoares@${SERVER}.utah.cloudlab.us" \
       "sudo systemctl stop knot 2>/dev/null || true; sudo killall knotd doq_server 2>/dev/null || true; sudo setsid -f ${QUICHE_BIN}/quiche-server --listen ${SRV_IP}:${target_port} --root /tmp/h3_root --cert /tmp/h3_cert.pem --key /tmp/h3_key.pem $qflags </dev/null >/tmp/eshield_run/quiche.log 2>&1; sleep 0.5"
+  elif [[ "$def" == eshield_knot_* ]]; then
+    ssh $SSH_OPTS "jsoares@${SERVER}.utah.cloudlab.us" \
+      "sudo systemctl stop knot 2>/dev/null || true; sudo killall knotd doq_server 2>/dev/null || true; sudo mkdir -p /run/knot /usr/local/var/lib/knot && sudo chown -R knot:knot /run/knot /usr/local/var/lib/knot && sudo setsid -f \$HOME/knot-dns/src/knotd -c /etc/knot/knot.conf </dev/null >/tmp/eshield_run/knot_patched.log 2>&1; sleep 0.8"
   elif [[ "$def" == eshield_* ]] || [ "$def" = "doq_native" ]; then
     ssh $SSH_OPTS "jsoares@${SERVER}.utah.cloudlab.us" \
       "sudo systemctl stop knot 2>/dev/null || true; sudo killall knotd doq_server 2>/dev/null || true; cd ~/eShield && sudo setsid -f ./bin/doq_server ${SRV_IP} ${target_port} /tmp/eshield_run/doq_cert.pem /tmp/eshield_run/doq_key.pem </dev/null >/tmp/eshield_run/doq.log 2>&1; sleep 0.5"
@@ -208,6 +211,18 @@ if [ "$STAGE" = "all" ] || [ "$STAGE" = "post_e1_e2" ]; then
       run_point "E6_h3" "afxdp_quiche_retry" "none" "$A" "16" "$R"
       run_point "E6_h3" "eshield_quiche_always" "none" "$A" "16" "$R"
       run_point "E6_h3" "eshield_quiche_ondemand" "dt" "$A" "16" "$R"
+    done
+  done
+fi
+
+if [ "$STAGE" = "all" ] || [ "$STAGE" = "e7_knot" ]; then
+  # E7: Knot DNS 3.3.4 native vs eShield + patched Knot DNS 3.3.4
+  for R in $(seq 1 $REPS); do
+    for A in none initial bad-token short; do
+      setup_knot_doq udp
+      run_point "E7_knot" "knot_udp" "none" "$A" "16" "$R"
+      run_point "E7_knot" "eshield_knot_always" "none" "$A" "16" "$R"
+      run_point "E7_knot" "eshield_knot_ondemand" "dt" "$A" "16" "$R"
     done
   done
 fi
