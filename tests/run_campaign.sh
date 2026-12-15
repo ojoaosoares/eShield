@@ -45,17 +45,8 @@ zone:
     storage: "/var/lib/knot"
     file: "example.com.zone"
 KCFG
-if [ ! -f /var/lib/knot/example.com.zone ]; then
-  cat >/var/lib/knot/example.com.zone <<ZONE
-\$ORIGIN example.com.
-\$TTL 3600
-@ IN SOA ns1.example.com. admin.example.com. 1 3600 600 86400 300
-@ IN NS ns1.example.com.
-ns1 IN A ${SRV_IP}
-www IN A ${SRV_IP}
-ZONE
-  chown knot:knot /var/lib/knot/example.com.zone
-fi
+printf "example.com. 3600 IN SOA ns1.example.com. admin.example.com. 1 3600 600 86400 300\nexample.com. 3600 IN NS ns1.example.com.\nns1.example.com. 3600 IN A ${SRV_IP}\nwww.example.com. 3600 IN A ${SRV_IP}\n" > /var/lib/knot/example.com.zone
+chown knot:knot /var/lib/knot/example.com.zone
 systemctl restart knot
 EOF
 }
@@ -66,13 +57,14 @@ run_point() {
   iface=$(ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
     "ip -o -4 addr show | awk '/${SRV_IP}/{print \$2; exit}'")
 
-  # Set server RSS queues
   ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
     "sudo ethtool -L $iface combined $cores 2>/dev/null || true; sudo killall eshield 2>/dev/null || true"
 
-  # Attach eShield if defense is eshield_*
   if [[ "$def" == eshield_* ]]; then
-    local flags="--port $PORT --enforce-cid"
+    local flags="--port $PORT"
+    if [ "$atk" = "short" ] || [ "$def" = "eshield_enforce_cid" ]; then
+      flags="$flags --enforce-cid"
+    fi
     if [ "$def" = "eshield_on_demand" ]; then
       flags="$flags --on-demand --model $model --rate-pps 5000"
     fi
@@ -80,11 +72,9 @@ run_point() {
       "cd ~/eShield && sudo nohup ./bin/eshield $iface $flags </dev/null >/tmp/es.log 2>&1 & sleep 1"
   fi
 
-  # Start CPU sampler on server
   ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
     "awk '/^cpu /{print \$2+\$3+\$4+\$5+\$6+\$7+\$8, \$5+\$6}' /proc/stat > /tmp/cpu0"
 
-  # Start attacker if atk != none
   local atk_tmp
   atk_tmp=$(mktemp)
   if [ "$atk" != "none" ]; then
@@ -92,12 +82,27 @@ run_point() {
       "cd ~/eShield && ./bin/flood_quic $SRV_IP $PORT $atk $DUR 8" > "$atk_tmp" &
   fi
 
-  # Run benign DoQ clients (kxdpgun over QUIC)
   local cli_tmp
   cli_tmp=$(mktemp)
   for h in $CLIENTS; do
-    ssh -o ConnectTimeout=20 "jsoares@${h}.utah.cloudlab.us" \
-      "echo 'www.example.com A' > /tmp/q.txt && sudo kxdpgun -t $DUR -Q 5000 -U -p $PORT -i /tmp/q.txt $SRV_IP 2>&1 | awk '/total queries:/{q=\$3} /answered:/{a=\$2} END{printf \"%.1f\n\", (a+0)/$DUR}'" >> "$cli_tmp" &
+    ssh -o ConnectTimeout=20 "jsoares@${h}.utah.cloudlab.us" "bash -s" <<EOF >> "$cli_tmp" &
+tmp=\$(mktemp)
+END=\$((SECONDS + $DUR))
+for w in \$(seq 1 8); do
+  (
+    c=0
+    while [ \$SECONDS -lt \$END ]; do
+      if kdig @${SRV_IP} -p ${PORT} +quic +time=1 +retry=0 www.example.com 2>/dev/null | grep -q "status: NOERROR"; then
+        c=\$((c+1))
+      fi
+    done
+    echo \$c >> "\$tmp"
+  ) &
+done
+wait
+awk -v d="$DUR" '{s+=\$1} END{printf "%.1f\n", s/d}' "\$tmp"
+rm -f "\$tmp"
+EOF
   done
   wait
 
