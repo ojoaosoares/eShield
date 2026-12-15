@@ -249,19 +249,20 @@ static __always_inline int emit_retry(struct xdp_md *ctx,
     }
 
     __u32 retry_body_len = p - retry_start;
-    __u32 new_udp_payload = retry_body_len + ESHIELD_RETRY_TAG_LEN;
-    __u32 new_pkt_len = sizeof(struct ethhdr) + sizeof(struct iphdr) +
+    __u64 new_udp_payload = (__u64)retry_body_len + ESHIELD_RETRY_TAG_LEN;
+    __u64 new_pkt_len = sizeof(struct ethhdr) + sizeof(struct iphdr) +
                         sizeof(struct udphdr) + new_udp_payload;
 
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
-    __s64 cur_len = (__s64)(data_end - data);
-    if (bpf_xdp_adjust_tail(ctx, (__s32)(new_pkt_len - cur_len)))
+    long cur_len = (long)data_end - (long)data;
+    __s32 delta = (__s32)((long)new_pkt_len - cur_len);
+    if (bpf_xdp_adjust_tail(ctx, delta))
         return XDP_DROP;
 
     data = (void *)(long)ctx->data;
     data_end = (void *)(long)ctx->data_end;
-    if (data + new_pkt_len > data_end)
+    if ((__u8 *)data + (new_pkt_len & 0xffULL) > (__u8 *)data_end)
         return XDP_DROP;
 
     struct ethhdr *eth = data;
