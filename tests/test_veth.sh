@@ -27,9 +27,8 @@ trap cleanup EXIT
 make -C kmod >/dev/null
 make -j"$(nproc)" >/dev/null
 
-if [ ! -d /sys/module/eshield_crypto ]; then
-  insmod kmod/eshield_crypto.ko
-fi
+rmmod eshield_crypto 2>/dev/null || true
+insmod kmod/eshield_crypto.ko
 
 ip netns add "$NS"
 ip link add "$VETH_SRV" type veth peer name "$VETH_CLI"
