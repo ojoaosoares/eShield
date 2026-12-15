@@ -26,12 +26,13 @@ fi
 deploy_all() {
   echo "=== Deploying eShield + doq_server + afxdp_retry_proxy + quiche to $SERVER, $ATTACKER, $CLIENTS ==="
   ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
-    "sudo killall eshield doq_server afxdp_retry_proxy quiche-server 2>/dev/null || true; iface=\$(ip -o -4 addr show | awk '/${SRV_IP}/{print \$2; exit}'); [ -n \"\$iface\" ] && sudo ip link set \$iface xdp off 2>/dev/null || true; sudo rm -rf /tmp/eshield_run && sudo mkdir -p /tmp/eshield_run && sudo chmod 777 /tmp/eshield_run; rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && make kmod && make -j\$(nproc) && gcc -O2 -Wall -Wextra -pthread backend/doq_server.c -o bin/doq_server -lngtcp2 -lngtcp2_crypto_gnutls -lgnutls && openssl ecparam -name prime256v1 -genkey -noout -out /tmp/eshield_run/doq_key.pem && openssl req -new -x509 -key /tmp/eshield_run/doq_key.pem -out /tmp/eshield_run/doq_cert.pem -days 365 -subj '/CN=${SRV_IP}' 2>/dev/null && sudo rmmod eshield_crypto 2>/dev/null || true; if [ ! -d /sys/module/eshield_crypto ]; then sudo insmod kmod/eshield_crypto.ko; fi; if [ ! -x ~/TurboRetry/server/receiver/quiche/quiche/target/release/quiche-server ]; then bash ~/eShield/scripts/setup_quiche.sh; fi"
+    "sudo killall eshield doq_server afxdp_retry_proxy quiche-server 2>/dev/null || true; iface=\$(ip -o -4 addr show | awk '/${SRV_IP}/{print \$2; exit}'); [ -n \"\$iface\" ] && sudo ip link set \$iface xdp off 2>/dev/null || true; sudo rm -rf /tmp/eshield_run && sudo mkdir -p /tmp/eshield_run && sudo chmod 777 /tmp/eshield_run; rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && make kmod && make -j\$(nproc) && gcc -O2 -Wall -Wextra -pthread backend/doq_server.c -o bin/doq_server -lngtcp2 -lngtcp2_crypto_gnutls -lgnutls && gcc -O2 -Wall -Wextra -pthread tests/doq_bench.c -o bin/doq_bench -lngtcp2 -lngtcp2_crypto_gnutls -lgnutls && openssl ecparam -name prime256v1 -genkey -noout -out /tmp/eshield_run/doq_key.pem && openssl req -new -x509 -key /tmp/eshield_run/doq_key.pem -out /tmp/eshield_run/doq_cert.pem -days 365 -subj '/CN=${SRV_IP}' 2>/dev/null && sudo rmmod eshield_crypto 2>/dev/null || true; if [ ! -d /sys/module/eshield_crypto ]; then sudo insmod kmod/eshield_crypto.ko; fi; if [ ! -x ~/TurboRetry/server/receiver/quiche/quiche/target/release/quiche-server ]; then bash ~/eShield/scripts/setup_quiche.sh; fi"
   ssh -o ConnectTimeout=20 "jsoares@${ATTACKER}.utah.cloudlab.us" \
     "rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && mkdir -p bin && gcc -O2 -pthread tests/flood_quic.c -o bin/flood_quic"
   for h in $CLIENTS; do
     ssh -o ConnectTimeout=20 "jsoares@${h}.utah.cloudlab.us" "test -x /tmp/quiche-client" 2>/dev/null || \
       scp -3 -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us:~/TurboRetry/server/receiver/quiche/quiche/target/release/quiche-client" "jsoares@${h}.utah.cloudlab.us:/tmp/quiche-client"
+    scp -3 -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us:~/eShield/bin/doq_bench" "jsoares@${h}.utah.cloudlab.us:/tmp/doq_bench"
   done
 }
 
@@ -122,21 +123,16 @@ run_point() {
   local cli_tmp
   cli_tmp=$(mktemp)
   for h in $CLIENTS; do
-    ssh -o ConnectTimeout=20 "jsoares@${h}.utah.cloudlab.us" "bash -s" <<EOF >> "$cli_tmp" &
+    if [ "$is_h3" -eq 1 ]; then
+      ssh $SSH_OPTS "jsoares@${h}.utah.cloudlab.us" "bash -s" <<EOF >> "$cli_tmp" &
 tmp=\$(mktemp)
 END=\$((SECONDS + $DUR))
 for w in \$(seq 1 8); do
   (
     c=0
     while [ \$SECONDS -lt \$END ]; do
-      if [ "$is_h3" -eq 1 ]; then
-        if timeout 2 /tmp/quiche-client --no-verify "https://${SRV_IP}:${target_port}/index.html" 2>/dev/null | grep -q "ok"; then
-          c=\$((c+1))
-        fi
-      else
-        if timeout 2 kdig @${SRV_IP} -p ${target_port} +quic +time=1 +retry=0 www.example.com 2>/dev/null | grep -q "status: NOERROR"; then
-          c=\$((c+1))
-        fi
+      if timeout 2 /tmp/quiche-client --no-verify "https://${SRV_IP}:${target_port}/index.html" 2>/dev/null | grep -q "ok"; then
+        c=\$((c+1))
       fi
     done
     echo \$c >> "\$tmp"
@@ -146,6 +142,10 @@ wait
 awk -v d="$DUR" '{s+=\$1} END{printf "%.1f\n", s/d}' "\$tmp"
 rm -f "\$tmp"
 EOF
+    else
+      ssh $SSH_OPTS "jsoares@${h}.utah.cloudlab.us" \
+        "/tmp/doq_bench ${SRV_IP} ${target_port} ${DUR} 16 16 | awk -F'qps=| ' '{print \$2}'" >> "$cli_tmp" &
+    fi
   done
   wait
 
