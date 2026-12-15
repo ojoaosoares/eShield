@@ -74,7 +74,7 @@ struct eshield_stats {
     __u32 win_cid_cnt;
     __u32 state;          /* enum eshield_state */
     __u32 drain_cnt;
-    __u32 pad;
+    __u32 pending_rc;
 };
 
 struct eshield_token {
