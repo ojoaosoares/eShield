@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+[ -f "$HOME/.cargo/env" ] && source "$HOME/.cargo/env"
+export PATH="$HOME/.cargo/bin:$PATH"
+
 TURBORETRY_QUICHE_DIR="${TURBORETRY_QUICHE_DIR:-$HOME/TurboRetry/server/receiver/quiche}"
 
 if [ ! -d "$TURBORETRY_QUICHE_DIR" ]; then
