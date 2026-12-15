@@ -303,13 +303,12 @@ int eshield_retry_tail(struct xdp_md *ctx)
     data = (void *)(long)ctx->data;
     data_end = (void *)(long)ctx->data_end;
     if ((__u8 *)data + sizeof(struct ethhdr) + sizeof(struct iphdr) +
-        sizeof(struct udphdr) + sizeof(retry_buf) + ESHIELD_RETRY_TAG_LEN > (__u8 *)data_end)
+        sizeof(struct udphdr) > (__u8 *)data_end)
         return XDP_DROP;
 
     struct ethhdr *eth = data;
     struct iphdr *ip = (void *)(eth + 1);
     struct udphdr *udp = (void *)(ip + 1);
-    __u8 *payload = (__u8 *)(udp + 1);
 
     /* Swap L2/L3/L4 addresses */
     __u8 tmp_mac[ETH_ALEN];
@@ -330,12 +329,13 @@ int eshield_retry_tail(struct xdp_md *ctx)
     udp->len = bpf_htons((__u16)(sizeof(*udp) + new_udp_payload));
     udp->check = 0; /* Valid in IPv4 UDP (RFC 768) */
 
-    __builtin_memcpy(payload, retry_buf, sizeof(retry_buf));
-    if (retry_body_len <= sizeof(retry_buf)) {
-        __u8 *tag_dst = payload + retry_body_len;
-        if (tag_dst + ESHIELD_RETRY_TAG_LEN <= (__u8 *)data_end)
-            __builtin_memcpy(tag_dst, tag, ESHIELD_RETRY_TAG_LEN);
-    }
+    __u32 hdr_off = sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct udphdr);
+    if (retry_body_len == 0 || retry_body_len > sizeof(retry_buf))
+        return XDP_DROP;
+    if (bpf_xdp_store_bytes(ctx, hdr_off, retry_buf, retry_body_len))
+        return XDP_DROP;
+    if (bpf_xdp_store_bytes(ctx, hdr_off + retry_body_len, tag, ESHIELD_RETRY_TAG_LEN))
+        return XDP_DROP;
 
     st->retry_tx++;
     return XDP_TX;
