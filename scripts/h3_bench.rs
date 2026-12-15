@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 
 use mio::net::UdpSocket;
 use mio::{Events, Interest, Poll, Token};
-use quiche::h3::NameValue;
 use ring::rand::{SecureRandom, SystemRandom};
 
 const MAX_DATAGRAM_SIZE: usize = 1350;
@@ -16,7 +15,6 @@ struct Slot {
     h3: Option<quiche::h3::Connection>,
     req_sent: bool,
     start: Instant,
-    token: Token,
 }
 
 fn new_slot(
@@ -43,7 +41,6 @@ fn new_slot(
         h3: None,
         req_sent: false,
         start: Instant::now(),
-        token,
     })
 }
 
@@ -142,8 +139,12 @@ fn worker(peer: SocketAddr, dur: Duration, conns: usize) -> (u64, u64, Vec<u64>)
                                 sl.req_sent = true;
                             }
                         }
+                        let mut body = [0u8; 4096];
                         loop {
                             match h3.poll(&mut sl.conn) {
+                                Ok((sid, quiche::h3::Event::Data)) => {
+                                    while h3.recv_body(&mut sl.conn, sid, &mut body).is_ok() {}
+                                }
                                 Ok((_, quiche::h3::Event::Finished)) => {
                                     completed = true;
                                     break;
