@@ -236,7 +236,7 @@ static struct quic_conn *create_conn(struct worker_ctx *w, const ngtcp2_pkt_hd *
                                      uint64_t now)
 {
     ngtcp2_cid scid;
-    if (hd->token.len == sizeof(struct eshield_token) && hd->dcidlen == ESHIELD_CID_LEN) {
+    if (hd->token.len == sizeof(struct eshield_token) && hd->dcid.datalen == ESHIELD_CID_LEN) {
         scid = hd->dcid;
     } else {
         scid.datalen = 16;
