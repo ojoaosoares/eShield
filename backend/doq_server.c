@@ -100,13 +100,13 @@ static void rand_cb(uint8_t *dest, size_t destlen, const ngtcp2_rand_ctx *ctx)
 static int get_new_connection_id_cb(ngtcp2_conn *conn, ngtcp2_cid *cid,
                                     uint8_t *token, size_t cidlen, void *user_data)
 {
-    (void)conn;
-    struct worker_ctx *w = user_data;
+    (void)user_data;
+    uint32_t s = (uint32_t)timestamp_ns() ^ (uint32_t)(uintptr_t)conn ^ 0x85ebca6bU;
     for (size_t i = 0; i < cidlen; i++)
-        cid->data[i] = (uint8_t)fast_rand(&w->rng);
+        cid->data[i] = (uint8_t)fast_rand(&s);
     cid->datalen = cidlen;
     for (size_t i = 0; i < NGTCP2_STATELESS_RESET_TOKENLEN; i++)
-        token[i] = (uint8_t)fast_rand(&w->rng);
+        token[i] = (uint8_t)fast_rand(&s);
     return 0;
 }
 
