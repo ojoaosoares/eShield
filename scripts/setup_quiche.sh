@@ -37,12 +37,8 @@ if marker not in src:
     assert target in src, "validate_token signature not found in quiche-server.rs"
     src = src.replace(target, patch, 1)
     src = src.replace(
-        "if scid.len() != hdr.dcid.len() {",
-        "if scid.len() != hdr.dcid.len() && hdr.dcid.len() != 16 {",
-    )
-    src = src.replace(
-        "scid.copy_from_slice(&hdr.dcid);\n                }\n\n                let scid = quiche::ConnectionId::from_vec(scid.to_vec());",
-        "if scid.len() == hdr.dcid.len() {\n                        scid.copy_from_slice(&hdr.dcid);\n                    }\n                }\n\n                let scid = if hdr.token.as_ref().map_or(false, |t| t.len() == 37) {\n                    hdr.dcid.clone()\n                } else {\n                    quiche::ConnectionId::from_vec(scid.to_vec())\n                };",
+        "const RETRY_CONNECTION_ID_LEN: usize = 8;",
+        "const RETRY_CONNECTION_ID_LEN: usize = 16;",
     )
     src = src.replace("setsockopt(sock.as_raw_fd(), TxTime, &config)?;", "setsockopt(sock, TxTime, &config)?;")
     src = src.replace(
