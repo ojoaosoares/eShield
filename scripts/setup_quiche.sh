@@ -35,8 +35,14 @@ if marker not in src:
         return Some(quiche::ConnectionId::from_ref(&token[9..9 + odcidl]));
     }"""
     assert target in src, "validate_token signature not found in quiche-server.rs"
-    p.write_text(src.replace(target, patch, 1))
-    print("Patched quiche-server.rs with eShield 37B token support.")
+    src = src.replace(target, patch, 1)
+    src = src.replace("setsockopt(sock.as_raw_fd(), TxTime, &config)?;", "setsockopt(sock, TxTime, &config)?;")
+    src = src.replace(
+        "                    peer_addr\n                );\n            },\n        }",
+        "                    peer_addr\n                );\n            },\n            _ => {},\n        }",
+    )
+    p.write_text(src)
+    print("Patched quiche-server.rs with eShield 37B token support and nix/PathEvent fixes.")
 else:
     print("quiche-server.rs already patched.")
 PY
