@@ -38,7 +38,7 @@ deploy_all() {
 setup_knot_doq() {
   local mode="$1" # udp or afxdp
   ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" "sudo bash -s" <<EOF
-killall doq_server 2>/dev/null || true
+killall doq_server knotd lt-knotd 2>/dev/null || true
 cat >/etc/knot/knot.conf <<KCFG
 server:
     rundir: "/run/knot"
