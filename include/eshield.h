@@ -18,7 +18,7 @@
 /* Reactive XDP ML window: 64 packets/window, 1-in-8 packet feature sampling. */
 #define ESHIELD_WIN_PKTS      64U
 #define ESHIELD_SAMPLE_MASK   7U
-#define ESHIELD_DRAIN_WINS    4U
+#define ESHIELD_DRAIN_WINS    32U
 
 enum eshield_state {
     ESHIELD_STATE_OFF = 0,      /* Normal traffic: zero-RTT XDP_PASS */

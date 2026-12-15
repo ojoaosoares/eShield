@@ -60,7 +60,7 @@ static void clear_bloom_map(int map_fd)
         bpf_map_update_elem(map_fd, &i, &zero, BPF_ANY);
 }
 
-static void print_stats(int map_fd)
+static void print_stats(int map_fd, __u8 on_demand)
 {
     int ncpus = libbpf_num_possible_cpus();
     if (ncpus <= 0)
@@ -95,8 +95,9 @@ static void print_stats(int map_fd)
         }
     }
 
-    const char *sname = max_state == ESHIELD_STATE_ACTIVE ? "ACTIVE" :
-                        (max_state == ESHIELD_STATE_DRAINING ? "DRAINING" : "OFF");
+    const char *sname = !on_demand ? "ALWAYS_ON" :
+                        (max_state == ESHIELD_STATE_ACTIVE ? "ACTIVE" :
+                        (max_state == ESHIELD_STATE_DRAINING ? "DRAINING" : "OFF"));
     double ml_avg_ns = tot.ml_evals ? (double)tot.ml_ns / (double)tot.ml_evals : 0.0;
 
     printf("[eShield stats] state=%s ml_evals=%llu ml_avg_ns=%.1f first_active_ns=%llu "
@@ -262,10 +263,10 @@ int main(int argc, char **argv)
         }
 
         if (sec % 5 == 0)
-            print_stats(bpf_map__fd(skel->maps.stats_map));
+            print_stats(bpf_map__fd(skel->maps.stats_map), cfg.on_demand);
     }
 
-    print_stats(bpf_map__fd(skel->maps.stats_map));
+    print_stats(bpf_map__fd(skel->maps.stats_map), cfg.on_demand);
     bpf_xdp_detach(ifindex, xdp_flags, NULL);
     eshield_xdp__destroy(skel);
     return 0;

@@ -17,6 +17,7 @@ H3_PORT=4433
 REPS="${REPS:-3}"
 DUR="${DUR:-15}"
 QUICHE_BIN="\$HOME/TurboRetry/server/receiver/quiche/quiche/target/release"
+SSH_OPTS="-o ConnectTimeout=20 -o ControlMaster=auto -o ControlPath=/tmp/eshield_ssh_%h -o ControlPersist=120"
 
 if [ ! -f "$CSV" ]; then
   echo "exp,defense,model,attack,cores,rep,client_qps,atk_pps,cpu_pct,state,ml_evals,ml_avg_ns,retry_tx,token_valid,token_invalid,token_replay,short_dropped" > "$CSV"
@@ -54,7 +55,16 @@ zone:
 KCFG
 printf "example.com. 3600 IN SOA ns1.example.com. admin.example.com. 1 3600 600 86400 300\nexample.com. 3600 IN NS ns1.example.com.\nns1.example.com. 3600 IN A ${SRV_IP}\nwww.example.com. 3600 IN A ${SRV_IP}\n" > /var/lib/knot/example.com.zone
 chown knot:knot /var/lib/knot/example.com.zone
-systemctl restart knot
+if [ "$mode" = "afxdp" ]; then
+  systemctl stop knot 2>/dev/null || true
+  killall knotd 2>/dev/null || true
+  setsid -f knotd -c /etc/knot/knot.conf </dev/null >/tmp/eshield_run/knot_afxdp.log 2>&1
+  sleep 1
+  pgrep -x knotd >/dev/null
+else
+  killall knotd 2>/dev/null || true
+  systemctl restart knot
+fi
 EOF
 }
 
@@ -76,11 +86,11 @@ run_point() {
   if [ "$is_h3" -eq 1 ]; then
     local qflags=""
     [ "$def" = "quiche_no_retry" ] && qflags="--no-retry"
-    ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
-      "sudo systemctl stop knot 2>/dev/null || true; sudo killall doq_server 2>/dev/null || true; sudo setsid -f ${QUICHE_BIN}/quiche-server --listen ${SRV_IP}:${target_port} --root /tmp/h3_root --cert /tmp/h3_cert.pem --key /tmp/h3_key.pem $qflags </dev/null >/tmp/eshield_run/quiche.log 2>&1; sleep 0.5"
+    ssh $SSH_OPTS "jsoares@${SERVER}.utah.cloudlab.us" \
+      "sudo systemctl stop knot 2>/dev/null || true; sudo killall knotd doq_server 2>/dev/null || true; sudo setsid -f ${QUICHE_BIN}/quiche-server --listen ${SRV_IP}:${target_port} --root /tmp/h3_root --cert /tmp/h3_cert.pem --key /tmp/h3_key.pem $qflags </dev/null >/tmp/eshield_run/quiche.log 2>&1; sleep 0.5"
   elif [[ "$def" == eshield_* ]] || [ "$def" = "doq_native" ]; then
-    ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
-      "sudo systemctl stop knot 2>/dev/null || true; sudo killall doq_server 2>/dev/null || true; cd ~/eShield && sudo setsid -f ./bin/doq_server ${SRV_IP} ${target_port} /tmp/eshield_run/doq_cert.pem /tmp/eshield_run/doq_key.pem </dev/null >/tmp/eshield_run/doq.log 2>&1; sleep 0.5"
+    ssh $SSH_OPTS "jsoares@${SERVER}.utah.cloudlab.us" \
+      "sudo systemctl stop knot 2>/dev/null || true; sudo killall knotd doq_server 2>/dev/null || true; cd ~/eShield && sudo setsid -f ./bin/doq_server ${SRV_IP} ${target_port} /tmp/eshield_run/doq_cert.pem /tmp/eshield_run/doq_key.pem </dev/null >/tmp/eshield_run/doq.log 2>&1; sleep 0.5"
   fi
 
   if [[ "$def" == afxdp_* ]]; then
