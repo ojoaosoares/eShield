@@ -21,9 +21,9 @@ if [ ! -f "$CSV" ]; then
 fi
 
 deploy_all() {
-  echo "=== Deploying eShield to $SERVER and flood_quic to $ATTACKER ==="
+  echo "=== Deploying eShield + doq_server to $SERVER and flood_quic to $ATTACKER ==="
   ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
-    "sudo killall eshield 2>/dev/null || true; iface=\$(ip -o -4 addr show | awk '/${SRV_IP}/{print \$2; exit}'); [ -n \"\$iface\" ] && sudo ip link set \$iface xdp off 2>/dev/null || true; rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && make kmod && make -j\$(nproc) && sudo rmmod eshield_crypto 2>/dev/null || true; if [ ! -d /sys/module/eshield_crypto ]; then sudo insmod kmod/eshield_crypto.ko; fi"
+    "sudo killall eshield doq_server 2>/dev/null || true; iface=\$(ip -o -4 addr show | awk '/${SRV_IP}/{print \$2; exit}'); [ -n \"\$iface\" ] && sudo ip link set \$iface xdp off 2>/dev/null || true; rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && make kmod && make -j\$(nproc) && gcc -O2 -Wall -Wextra backend/doq_server.c -o bin/doq_server -lngtcp2 -lngtcp2_crypto_gnutls -lgnutls && openssl req -x509 -newkey rsa:2048 -keyout /tmp/doq_key.pem -out /tmp/doq_cert.pem -days 365 -nodes -subj '/CN=${SRV_IP}' 2>/dev/null && sudo rmmod eshield_crypto 2>/dev/null || true; if [ ! -d /sys/module/eshield_crypto ]; then sudo insmod kmod/eshield_crypto.ko; fi"
   ssh -o ConnectTimeout=20 "jsoares@${ATTACKER}.utah.cloudlab.us" \
     "rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && mkdir -p bin && gcc -O2 -pthread tests/flood_quic.c -o bin/flood_quic"
 }
@@ -31,6 +31,7 @@ deploy_all() {
 setup_knot_doq() {
   local mode="$1" # udp or afxdp
   ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" "sudo bash -s" <<EOF
+killall doq_server 2>/dev/null || true
 cat >/etc/knot/knot.conf <<KCFG
 server:
     rundir: "/run/knot"
@@ -60,9 +61,14 @@ run_point() {
   ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
     "sudo ethtool -L $iface combined $cores 2>/dev/null || true; sudo killall eshield 2>/dev/null || true"
 
+  if [[ "$def" == eshield_* ]] || [ "$def" = "doq_native" ]; then
+    ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
+      "sudo systemctl stop knot 2>/dev/null || true; sudo killall doq_server 2>/dev/null || true; cd ~/eShield && nohup ./bin/doq_server ${SRV_IP} ${PORT} /tmp/doq_cert.pem /tmp/doq_key.pem </dev/null >/tmp/doq.log 2>&1 & sleep 0.5"
+  fi
+
   if [[ "$def" == eshield_* ]]; then
     local flags="--port $PORT"
-    if [ "$atk" = "short" ] || [ "$def" = "eshield_enforce_cid" ]; then
+    if [ "$atk" = "short" ]; then
       flags="$flags --enforce-cid"
     fi
     if [ "$def" = "eshield_on_demand" ]; then
@@ -127,11 +133,12 @@ EOF
 
 deploy_all
 
-# E1 & E2: Knot UDP vs Knot AF_XDP vs eShield always-on vs eShield on-demand
-setup_knot_doq udp
+# E1 & E2: Knot UDP vs DoQ Native vs eShield always-on vs eShield on-demand
 for R in $(seq 1 $REPS); do
   for A in none initial bad-token short; do
+    setup_knot_doq udp
     run_point "E1_E2" "knot_udp" "none" "$A" "16" "$R"
+    run_point "E1_E2" "doq_native" "none" "$A" "16" "$R"
     run_point "E1_E2" "eshield_always_on" "none" "$A" "16" "$R"
     run_point "E1_E2" "eshield_on_demand" "dt" "$A" "16" "$R"
   done
@@ -145,7 +152,6 @@ for R in $(seq 1 $REPS); do
 done
 
 # E4: Model comparison under attack (dt vs rf vs nn)
-setup_knot_doq udp
 for M in dt rf nn; do
   for R in $(seq 1 $REPS); do
     run_point "E4_models" "eshield_on_demand" "$M" "initial" "16" "$R"
