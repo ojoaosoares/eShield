@@ -125,7 +125,8 @@ static __always_inline int handle_short_header(const struct eshield_config *cfg,
                                                struct eshield_stats *st,
                                                __u8 *quic, void *data_end)
 {
-    if (!cfg->enforce_cid)
+    st->short_rx++;
+    if ((cfg->on_demand && !cfg->attack_mode) || !cfg->enforce_cid)
         return XDP_PASS;
 
     if ((void *)(quic + 1 + ESHIELD_CID_LEN) > data_end) {
@@ -331,9 +332,19 @@ int eshield_quic_xdp(struct xdp_md *ctx)
     if ((void *)(quic + 1) > data_end)
         return XDP_DROP;
 
+    __u64 udp_len = (__u64)(data_end - (void *)quic);
+    st->udp_pkts++;
+    st->udp_bytes += udp_len;
+    if (udp_len > st->max_seg_len)
+        st->max_seg_len = udp_len;
+    if (st->min_seg_len == 0 || udp_len < st->min_seg_len)
+        st->min_seg_len = udp_len;
+
     __u8 b0 = quic[0];
-    if (!(b0 & 0x80U))
+    if (!(b0 & 0x80U)) {
+        st->hdr_bytes += 1 + ESHIELD_CID_LEN;
         return handle_short_header(cfg, keys, st, quic, data_end);
+    }
 
     /* Long Header: need >= 6 bytes (flags + 4B version + 1B dcid_len) */
     if ((void *)(quic + 6) > data_end)
@@ -388,6 +399,14 @@ int eshield_quic_xdp(struct xdp_md *ctx)
         st->token_invalid++;
         return XDP_DROP;
     }
+
+    st->dcid_len_sum += dcid_len;
+    st->scid_len_sum += scid_len;
+    st->cid_samples++;
+    st->hdr_bytes += 7 + dcid_len + scid_len;
+
+    if (cfg->on_demand && !cfg->attack_mode)
+        return XDP_PASS;
 
     __u32 cur_epoch = (__u32)(bpf_ktime_get_ns() >> ESHIELD_EPOCH_SHIFT);
 

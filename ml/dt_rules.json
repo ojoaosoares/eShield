@@ -1,0 +1,475 @@
+{
+  "feature": "HeaderBytesMean",
+  "feature_idx": 19,
+  "threshold": 95.5,
+  "left": {
+    "feature": "initial_scid_len",
+    "feature_idx": 1,
+    "threshold": 20.5,
+    "left": {
+      "feature": "initial_dcid_len",
+      "feature_idx": 0,
+      "threshold": 20.5,
+      "left": {
+        "feature": "initial_dcid_len",
+        "feature_idx": 0,
+        "threshold": 2.5,
+        "left": {
+          "feature": "SegmentSizeMax",
+          "feature_idx": 17,
+          "threshold": 52.0,
+          "left": {
+            "feature": "HeaderBytesMean",
+            "feature_idx": 19,
+            "threshold": 17.5,
+            "left": {
+              "leaf": 0,
+              "probs": [
+                0.976826024996114,
+                0.023173975003886276
+              ]
+            },
+            "right": {
+              "leaf": 1,
+              "probs": [
+                0.0,
+                1.0
+              ]
+            }
+          },
+          "right": {
+            "feature": "TotalPayloadBytes",
+            "feature_idx": 5,
+            "threshold": 1129.0,
+            "left": {
+              "leaf": 1,
+              "probs": [
+                0.0,
+                1.0
+              ]
+            },
+            "right": {
+              "leaf": 0,
+              "probs": [
+                1.0,
+                0.0
+              ]
+            }
+          }
+        },
+        "right": {
+          "feature": "initial_scid_len",
+          "feature_idx": 1,
+          "threshold": 8.5,
+          "left": {
+            "feature": "initial_scid_len",
+            "feature_idx": 1,
+            "threshold": 2.5,
+            "left": {
+              "leaf": 0,
+              "probs": [
+                0.8777233710648114,
+                0.12227662893517842
+              ]
+            },
+            "right": {
+              "leaf": 0,
+              "probs": [
+                0.9950612360176185,
+                0.0049387639823869865
+              ]
+            }
+          },
+          "right": {
+            "feature": "TotalPayloadBytes",
+            "feature_idx": 5,
+            "threshold": 1130.5,
+            "left": {
+              "leaf": 1,
+              "probs": [
+                0.13932109145552107,
+                0.8606789085444796
+              ]
+            },
+            "right": {
+              "leaf": 0,
+              "probs": [
+                0.9993121160388926,
+                0.0006878839611074749
+              ]
+            }
+          }
+        }
+      },
+      "right": {
+        "feature": "TotalPayloadBytes",
+        "feature_idx": 5,
+        "threshold": 1130.5,
+        "left": {
+          "feature": "initial_scid_len",
+          "feature_idx": 1,
+          "threshold": 0.5,
+          "left": {
+            "feature": "initial_dcid_len",
+            "feature_idx": 0,
+            "threshold": 72.5,
+            "left": {
+              "leaf": 1,
+              "probs": [
+                0.0,
+                1.0
+              ]
+            },
+            "right": {
+              "leaf": 1,
+              "probs": [
+                0.46243551256252025,
+                0.5375644874374785
+              ]
+            }
+          },
+          "right": {
+            "leaf": 1,
+            "probs": [
+              0.0,
+              1.0
+            ]
+          }
+        },
+        "right": {
+          "feature": "n_initial",
+          "feature_idx": 8,
+          "threshold": 0.5,
+          "left": {
+            "leaf": 0,
+            "probs": [
+              1.0,
+              0.0
+            ]
+          },
+          "right": {
+            "leaf": 0,
+            "probs": [
+              1.0,
+              0.0
+            ]
+          }
+        }
+      }
+    },
+    "right": {
+      "feature": "SegmentSizeMax",
+      "feature_idx": 17,
+      "threshold": 1088.0,
+      "left": {
+        "feature": "SegmentSizeMin",
+        "feature_idx": 18,
+        "threshold": 73.5,
+        "left": {
+          "feature": "SegmentSizeMin",
+          "feature_idx": 18,
+          "threshold": 72.5,
+          "left": {
+            "feature": "initial_dcid_len",
+            "feature_idx": 0,
+            "threshold": 18.5,
+            "left": {
+              "leaf": 1,
+              "probs": [
+                0.0,
+                1.0
+              ]
+            },
+            "right": {
+              "leaf": 0,
+              "probs": [
+                0.6391306940138323,
+                0.3608693059861673
+              ]
+            }
+          },
+          "right": {
+            "feature": "initial_scid_len",
+            "feature_idx": 1,
+            "threshold": 45.0,
+            "left": {
+              "leaf": 1,
+              "probs": [
+                0.0,
+                1.0
+              ]
+            },
+            "right": {
+              "leaf": 0,
+              "probs": [
+                1.0,
+                0.0
+              ]
+            }
+          }
+        },
+        "right": {
+          "feature": "SegmentSizeMax",
+          "feature_idx": 17,
+          "threshold": 319.5,
+          "left": {
+            "feature": "SegmentSizeMin",
+            "feature_idx": 18,
+            "threshold": 318.5,
+            "left": {
+              "leaf": 1,
+              "probs": [
+                0.042044562993820554,
+                0.9579554370061784
+              ]
+            },
+            "right": {
+              "leaf": 0,
+              "probs": [
+                0.8113638083873923,
+                0.18863619161260733
+              ]
+            }
+          },
+          "right": {
+            "feature": "SegmentSizeMax",
+            "feature_idx": 17,
+            "threshold": 320.5,
+            "left": {
+              "leaf": 1,
+              "probs": [
+                0.0,
+                1.0
+              ]
+            },
+            "right": {
+              "leaf": 1,
+              "probs": [
+                0.0,
+                1.0
+              ]
+            }
+          }
+        }
+      },
+      "right": {
+        "leaf": 0,
+        "probs": [
+          1.0,
+          0.0
+        ]
+      }
+    }
+  },
+  "right": {
+    "feature": "TotalPayloadBytes",
+    "feature_idx": 5,
+    "threshold": 1024.5,
+    "left": {
+      "feature": "SegmentSizeMax",
+      "feature_idx": 17,
+      "threshold": 272.5,
+      "left": {
+        "feature": "initial_scid_len",
+        "feature_idx": 1,
+        "threshold": 1.5,
+        "left": {
+          "feature": "HeaderBytesMean",
+          "feature_idx": 19,
+          "threshold": 240.5,
+          "left": {
+            "feature": "TotalPayloadBytes",
+            "feature_idx": 5,
+            "threshold": 164.5,
+            "left": {
+              "leaf": 1,
+              "probs": [
+                0.4356697324034912,
+                0.564330267596509
+              ]
+            },
+            "right": {
+              "leaf": 1,
+              "probs": [
+                0.0,
+                1.0
+              ]
+            }
+          },
+          "right": {
+            "feature": "SegmentSizeMean",
+            "feature_idx": 16,
+            "threshold": 251.5,
+            "left": {
+              "leaf": 0,
+              "probs": [
+                0.7900729021922681,
+                0.20992709780773142
+              ]
+            },
+            "right": {
+              "leaf": 1,
+              "probs": [
+                0.0,
+                1.0
+              ]
+            }
+          }
+        },
+        "right": {
+          "feature": "SegmentSizeMean",
+          "feature_idx": 16,
+          "threshold": 248.5,
+          "left": {
+            "feature": "initial_dcid_len",
+            "feature_idx": 0,
+            "threshold": 101.5,
+            "left": {
+              "leaf": 1,
+              "probs": [
+                0.00592149184492467,
+                0.9940785081550799
+              ]
+            },
+            "right": {
+              "leaf": 1,
+              "probs": [
+                0.04322150673846641,
+                0.9567784932615374
+              ]
+            }
+          },
+          "right": {
+            "feature": "SegmentSizeMax",
+            "feature_idx": 17,
+            "threshold": 249.5,
+            "left": {
+              "leaf": 0,
+              "probs": [
+                0.5407421647482146,
+                0.4592578352517872
+              ]
+            },
+            "right": {
+              "leaf": 1,
+              "probs": [
+                0.03682504373354643,
+                0.9631749562664469
+              ]
+            }
+          }
+        }
+      },
+      "right": {
+        "feature": "SegmentSizeMax",
+        "feature_idx": 17,
+        "threshold": 350.5,
+        "left": {
+          "feature": "initial_dcid_len",
+          "feature_idx": 0,
+          "threshold": 201.5,
+          "left": {
+            "feature": "HeaderBytesMean",
+            "feature_idx": 19,
+            "threshold": 349.5,
+            "left": {
+              "leaf": 1,
+              "probs": [
+                0.005838812034052962,
+                0.9941611879659379
+              ]
+            },
+            "right": {
+              "leaf": 1,
+              "probs": [
+                0.1393210914555203,
+                0.8606789085444797
+              ]
+            }
+          },
+          "right": {
+            "feature": "n_0rtt",
+            "feature_idx": 10,
+            "threshold": 0.5,
+            "left": {
+              "leaf": 1,
+              "probs": [
+                0.03178988321417839,
+                0.9682101167858199
+              ]
+            },
+            "right": {
+              "leaf": 1,
+              "probs": [
+                0.2819801425594962,
+                0.7180198574405063
+              ]
+            }
+          }
+        },
+        "right": {
+          "feature": "initial_scid_len",
+          "feature_idx": 1,
+          "threshold": 1.5,
+          "left": {
+            "feature": "SegmentSizeMean",
+            "feature_idx": 16,
+            "threshold": 395.5,
+            "left": {
+              "leaf": 1,
+              "probs": [
+                0.16442968462388036,
+                0.8355703153761197
+              ]
+            },
+            "right": {
+              "leaf": 1,
+              "probs": [
+                0.01354950400249079,
+                0.9864504959975121
+              ]
+            }
+          },
+          "right": {
+            "feature": "initial_dcid_len",
+            "feature_idx": 0,
+            "threshold": 38.5,
+            "left": {
+              "leaf": 1,
+              "probs": [
+                0.001994848684754031,
+                0.998005151315253
+              ]
+            },
+            "right": {
+              "leaf": 1,
+              "probs": [
+                0.00587143799003707,
+                0.9941285620098049
+              ]
+            }
+          }
+        }
+      }
+    },
+    "right": {
+      "feature": "HeaderBytesMean",
+      "feature_idx": 19,
+      "threshold": 96.5,
+      "left": {
+        "leaf": 0,
+        "probs": [
+          1.0,
+          0.0
+        ]
+      },
+      "right": {
+        "leaf": 0,
+        "probs": [
+          1.0,
+          0.0
+        ]
+      }
+    }
+  }
+}

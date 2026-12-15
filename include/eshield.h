@@ -20,7 +20,9 @@ struct eshield_config {
     __u8  server_id;      /* Embedded in generated Retry SCID */
     __u8  enforce_cid;    /* 1 = drop Short Header packets with invalid DCID MAC */
     __u8  enable_bloom;   /* 1 = enforce one-time Retry Token via rotating Bloom filter */
-    __u8  pad[3];
+    __u8  on_demand;      /* 1 = bypass Retry/CID checks until attack_mode == 1 */
+    __u8  attack_mode;    /* Controlled by ML detector when on_demand == 1 */
+    __u8  pad;
 };
 
 struct eshield_keys {
@@ -41,6 +43,16 @@ struct eshield_stats {
     __u64 short_valid;
     __u64 short_dropped;
     __u64 crypto_fail;
+    /* Window telemetry for ML on-demand detector */
+    __u64 udp_pkts;
+    __u64 udp_bytes;
+    __u64 hdr_bytes;
+    __u64 max_seg_len;
+    __u64 min_seg_len;
+    __u64 dcid_len_sum;
+    __u64 scid_len_sum;
+    __u64 cid_samples;
+    __u64 short_rx;
 };
 
 struct eshield_token {
