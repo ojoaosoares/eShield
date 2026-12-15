@@ -1,0 +1,9 @@
+obj/
+bin/
+include/*.skel.h
+kmod/*.o
+kmod/*.ko
+kmod/*.mod*
+kmod/.*.cmd
+kmod/Module.symvers
+kmod/modules.order

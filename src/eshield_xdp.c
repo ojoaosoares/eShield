@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * eshield_xdp.c — Stateless XDP QUIC / DoQ DDoS Shield.
+ *
+ * 1. Initial (no token)  -> XDP_TX stateless Retry + AES-128-GCM Integrity Tag (kfunc)
+ * 2. Initial (with token)-> Validate MAC + epoch + IP + rotating Bloom filter (anti-replay)
+ * 3. Short Header (1-RTT)-> Validate DCID MAC in O(1), drop forged packets before sk_buff
+ */
+
+#include <linux/bpf.h>
+#include <linux/if_ether.h>
+#include <linux/ip.h>
+#include <linux/udp.h>
+#include <linux/in.h>
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_endian.h>
+#include "eshield.h"
+
+extern int bpf_xdp_quic_retry_tag(const void *aad, __u32 aad__sz,
+                                  void *tag_out, __u32 tag_out__sz) __ksym __weak;
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct eshield_config);
+} config_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 2);
+    __type(key, __u32);
+    __type(value, struct eshield_keys);
+} keys_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+} active_key_slot SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct eshield_stats);
+} stats_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, ESHIELD_BLOOM_WORDS);
+    __type(key, __u32);
+    __type(value, __u64);
+} bloom_a SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, ESHIELD_BLOOM_WORDS);
+    __type(key, __u32);
+    __type(value, __u64);
+} bloom_b SEC(".maps");
+
+static __always_inline __u16 ip_csum(struct iphdr *ip)
+{
+    __u32 csum = 0;
+    __u16 *p = (__u16 *)ip;
+    ip->check = 0;
+    for (int i = 0; i < 10; i++)
+        csum += p[i];
+    csum = (csum >> 16) + (csum & 0xffff);
+    csum += (csum >> 16);
+    return (__u16)~csum;
+}
+
+static __always_inline __u64 token_mac(__u32 k0, __u32 k1, const struct eshield_token *t)
+{
+    __u32 w2 = ((__u32)t->odcid_len << 24) | ((__u32)t->odcid[0] << 16) |
+               ((__u32)t->odcid[1] << 8) | (__u32)t->odcid[2];
+    __u32 w3 = ((__u32)t->odcid[3] << 24) | ((__u32)t->odcid[4] << 16) |
+               ((__u32)t->odcid[5] << 8) | (__u32)t->odcid[6];
+    return eshield_siphash64(k0, k1, t->epoch, t->client_ip, w2, w3);
+}
+
+static __always_inline __u64 cid_mac(__u32 k0, __u32 k1, const struct eshield_cid *c)
+{
+    __u32 m0 = ((__u32)c->server_id << 24) | ((__u32)c->epoch_lsb << 16) |
+               ((__u32)c->nonce[0] << 8) | (__u32)c->nonce[1];
+    __u32 m1 = ((__u32)c->nonce[2] << 24) | ((__u32)c->nonce[3] << 16) |
+               ((__u32)c->nonce[4] << 8) | (__u32)c->nonce[5];
+    return eshield_siphash64(k0, k1, m0, m1, 0, 0);
+}
+
+/* Returns 1 if token was already seen (replay), 0 if first use. */
+static __always_inline int bloom_check_and_set(__u32 active_bloom, __u64 mac)
+{
+    __u32 bit1 = (__u32)mac & ESHIELD_BLOOM_BITMASK;
+    __u32 bit2 = (__u32)(mac >> 32) & ESHIELD_BLOOM_BITMASK;
+    __u32 idx1 = bit1 >> 6;
+    __u32 idx2 = bit2 >> 6;
+    __u64 mask1 = 1ULL << (bit1 & 63U);
+    __u64 mask2 = 1ULL << (bit2 & 63U);
+
+    void *map = active_bloom ? (void *)&bloom_b : (void *)&bloom_a;
+    __u64 *w1 = bpf_map_lookup_elem(map, &idx1);
+    __u64 *w2 = bpf_map_lookup_elem(map, &idx2);
+    if (!w1 || !w2)
+        return 0;
+
+    __u64 old1 = __sync_fetch_and_or(w1, mask1);
+    __u64 old2 = __sync_fetch_and_or(w2, mask2);
+    return ((old1 & mask1) && (old2 & mask2)) ? 1 : 0;
+}
+
+static __always_inline const struct eshield_keys *get_keys(void)
+{
+    __u32 zero = 0;
+    __u32 *slot = bpf_map_lookup_elem(&active_key_slot, &zero);
+    __u32 idx = slot ? (*slot & 1U) : 0;
+    return bpf_map_lookup_elem(&keys_map, &idx);
+}
+
+static __always_inline int handle_short_header(const struct eshield_config *cfg,
+                                               const struct eshield_keys *keys,
+                                               struct eshield_stats *st,
+                                               __u8 *quic, void *data_end)
+{
+    if (!cfg->enforce_cid)
+        return XDP_PASS;
+
+    if ((void *)(quic + 1 + ESHIELD_CID_LEN) > data_end) {
+        st->short_dropped++;
+        return XDP_DROP;
+    }
+
+    struct eshield_cid cid;
+    __builtin_memcpy(&cid, quic + 1, sizeof(cid));
+
+    __u64 mac_cur = cid_mac(keys->k0, keys->k1, &cid);
+    if (cid.mac == mac_cur) {
+        st->short_valid++;
+        return XDP_PASS;
+    }
+
+    if (keys->rot_epoch) {
+        __u64 mac_prev = cid_mac(keys->k0_prev, keys->k1_prev, &cid);
+        if (cid.mac == mac_prev) {
+            st->short_valid++;
+            return XDP_PASS;
+        }
+    }
+
+    st->short_dropped++;
+    return XDP_DROP;
+}
+
+static __always_inline int emit_retry(struct xdp_md *ctx,
+                                      const struct eshield_config *cfg,
+                                      const struct eshield_keys *keys,
+                                      struct eshield_stats *st,
+                                      __u32 cur_epoch,
+                                      const __u8 *odcid, __u8 odcid_len,
+                                      const __u8 *client_scid, __u8 client_scid_len,
+                                      __be32 client_ip)
+{
+    if (!bpf_ksym_exists(bpf_xdp_quic_retry_tag)) {
+        st->crypto_fail++;
+        return XDP_PASS;
+    }
+    if (odcid_len > ESHIELD_MAX_CID_LEN || client_scid_len > ESHIELD_MAX_CID_LEN)
+        return XDP_DROP;
+
+    /* Build Retry Pseudo-Packet in scratch buffer:
+     * [odcid_len (1B) | odcid (0..20B) | retry_hdr (7B + scid_len + 16B) | token (37B)]
+     * Max size: 1 + 20 + 7 + 20 + 16 + 37 = 101 bytes. */
+    __u8 pseudo[128];
+    __builtin_memset(pseudo, 0, sizeof(pseudo));
+    __u32 p = 0;
+
+    pseudo[p++] = odcid_len;
+    for (int i = 0; i < ESHIELD_MAX_CID_LEN; i++) {
+        if (i < odcid_len && p < sizeof(pseudo))
+            pseudo[p++] = odcid[i];
+    }
+
+    __u32 retry_start = p;
+    /* Retry Long Header: 1 (Form=1, Fixed=1, Type=3=Retry, Unused=0) -> 0xf0 */
+    if (p + 5 >= sizeof(pseudo))
+        return XDP_DROP;
+    pseudo[p++] = 0xf0;
+    pseudo[p++] = 0x00;
+    pseudo[p++] = 0x00;
+    pseudo[p++] = 0x00;
+    pseudo[p++] = 0x01; /* QUIC v1 */
+
+    /* Retry DCID = client's SCID */
+    if (p >= sizeof(pseudo))
+        return XDP_DROP;
+    pseudo[p++] = client_scid_len;
+    for (int i = 0; i < ESHIELD_MAX_CID_LEN; i++) {
+        if (i < client_scid_len && p < sizeof(pseudo))
+            pseudo[p++] = client_scid[i];
+    }
+
+    /* Retry SCID = authenticated 16-byte eShield CID */
+    if (p + 1 + ESHIELD_CID_LEN > sizeof(pseudo))
+        return XDP_DROP;
+    pseudo[p++] = ESHIELD_CID_LEN;
+
+    struct eshield_cid scid = {
+        .server_id = cfg->server_id,
+        .epoch_lsb = (__u8)(cur_epoch & 0xffU),
+    };
+    __u32 r0 = bpf_get_prandom_u32();
+    __u32 r1 = bpf_get_prandom_u32();
+    scid.nonce[0] = (__u8)r0;
+    scid.nonce[1] = (__u8)(r0 >> 8);
+    scid.nonce[2] = (__u8)(r0 >> 16);
+    scid.nonce[3] = (__u8)(r0 >> 24);
+    scid.nonce[4] = (__u8)r1;
+    scid.nonce[5] = (__u8)(r1 >> 8);
+    scid.mac = cid_mac(keys->k0, keys->k1, &scid);
+    __builtin_memcpy(&pseudo[p], &scid, sizeof(scid));
+    p += sizeof(scid);
+
+    /* Retry Token (37 bytes) */
+    if (p + sizeof(struct eshield_token) > sizeof(pseudo))
+        return XDP_DROP;
+    struct eshield_token tok = {
+        .epoch = cur_epoch,
+        .client_ip = client_ip,
+        .odcid_len = odcid_len,
+    };
+    for (int i = 0; i < ESHIELD_MAX_CID_LEN; i++) {
+        if (i < odcid_len)
+            tok.odcid[i] = odcid[i];
+    }
+    tok.mac = token_mac(keys->k0, keys->k1, &tok);
+    __builtin_memcpy(&pseudo[p], &tok, sizeof(tok));
+    p += sizeof(tok);
+
+    __u8 tag[ESHIELD_RETRY_TAG_LEN];
+    if (bpf_xdp_quic_retry_tag(pseudo, p, tag, sizeof(tag))) {
+        st->crypto_fail++;
+        return XDP_PASS;
+    }
+
+    __u32 retry_body_len = p - retry_start;
+    __u32 new_udp_payload = retry_body_len + ESHIELD_RETRY_TAG_LEN;
+    __u32 new_pkt_len = sizeof(struct ethhdr) + sizeof(struct iphdr) +
+                        sizeof(struct udphdr) + new_udp_payload;
+
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    __s64 cur_len = (__s64)(data_end - data);
+    if (bpf_xdp_adjust_tail(ctx, (__s32)(new_pkt_len - cur_len)))
+        return XDP_DROP;
+
+    data = (void *)(long)ctx->data;
+    data_end = (void *)(long)ctx->data_end;
+    if (data + new_pkt_len > data_end)
+        return XDP_DROP;
+
+    struct ethhdr *eth = data;
+    struct iphdr *ip = (void *)(eth + 1);
+    struct udphdr *udp = (void *)(ip + 1);
+    __u8 *payload = (__u8 *)(udp + 1);
+
+    /* Swap L2/L3/L4 addresses */
+    __u8 tmp_mac[ETH_ALEN];
+    __builtin_memcpy(tmp_mac, eth->h_dest, ETH_ALEN);
+    __builtin_memcpy(eth->h_dest, eth->h_source, ETH_ALEN);
+    __builtin_memcpy(eth->h_source, tmp_mac, ETH_ALEN);
+
+    __be32 tmp_ip = ip->saddr;
+    ip->saddr = ip->daddr;
+    ip->daddr = tmp_ip;
+    ip->tot_len = bpf_htons((__u16)(sizeof(*ip) + sizeof(*udp) + new_udp_payload));
+    ip->ttl = 64;
+    ip->check = ip_csum(ip);
+
+    __be16 tmp_port = udp->source;
+    udp->source = udp->dest;
+    udp->dest = tmp_port;
+    udp->len = bpf_htons((__u16)(sizeof(*udp) + new_udp_payload));
+    udp->check = 0; /* Valid in IPv4 UDP (RFC 768) */
+
+    if (retry_start + retry_body_len > sizeof(pseudo))
+        return XDP_DROP;
+    for (int i = 0; i < 104; i++) {
+        if (i < (int)retry_body_len && (retry_start + i) < sizeof(pseudo))
+            payload[i] = pseudo[retry_start + i];
+    }
+    if (retry_body_len + ESHIELD_RETRY_TAG_LEN <= new_udp_payload) {
+        __builtin_memcpy(payload + retry_body_len, tag, ESHIELD_RETRY_TAG_LEN);
+    }
+
+    st->retry_tx++;
+    return XDP_TX;
+}
+
+SEC("xdp")
+int eshield_quic_xdp(struct xdp_md *ctx)
+{
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+
+    struct ethhdr *eth = data;
+    if ((void *)(eth + 1) > data_end || eth->h_proto != bpf_htons(ETH_P_IP))
+        return XDP_PASS;
+
+    struct iphdr *ip = (void *)(eth + 1);
+    if ((void *)(ip + 1) > data_end || ip->ihl != 5 || ip->protocol != IPPROTO_UDP)
+        return XDP_PASS;
+
+    struct udphdr *udp = (void *)(ip + 1);
+    if ((void *)(udp + 1) > data_end)
+        return XDP_PASS;
+
+    __u32 zero = 0;
+    struct eshield_config *cfg = bpf_map_lookup_elem(&config_map, &zero);
+    if (!cfg || udp->dest != bpf_htons(cfg->udp_port))
+        return XDP_PASS;
+
+    const struct eshield_keys *keys = get_keys();
+    struct eshield_stats *st = bpf_map_lookup_elem(&stats_map, &zero);
+    if (!keys || !st)
+        return XDP_PASS;
+
+    __u8 *quic = (__u8 *)(udp + 1);
+    if ((void *)(quic + 1) > data_end)
+        return XDP_DROP;
+
+    __u8 b0 = quic[0];
+    if (!(b0 & 0x80U))
+        return handle_short_header(cfg, keys, st, quic, data_end);
+
+    /* Long Header: need >= 6 bytes (flags + 4B version + 1B dcid_len) */
+    if ((void *)(quic + 6) > data_end)
+        return XDP_DROP;
+
+    __u32 version = bpf_ntohl(*(__be32 *)(quic + 1));
+    if (version != ESHIELD_QUIC_V1)
+        return XDP_PASS;
+
+    /* Only intercept Initial packets (Long Packet Type == 0x0) */
+    if ((b0 & 0x30U) != 0x00U)
+        return XDP_PASS;
+
+    st->initial_rx++;
+
+    __u8 dcid_len = quic[5];
+    if (dcid_len > ESHIELD_MAX_CID_LEN)
+        return XDP_DROP;
+
+    __u8 *p = quic + 6;
+    if ((void *)(p + dcid_len + 1) > data_end)
+        return XDP_DROP;
+
+    __u8 odcid[ESHIELD_MAX_CID_LEN] = {};
+    for (int i = 0; i < ESHIELD_MAX_CID_LEN; i++) {
+        if (i < dcid_len)
+            odcid[i] = p[i];
+    }
+    p += dcid_len;
+
+    __u8 scid_len = *p++;
+    if (scid_len > ESHIELD_MAX_CID_LEN || (void *)(p + scid_len + 1) > data_end)
+        return XDP_DROP;
+
+    __u8 client_scid[ESHIELD_MAX_CID_LEN] = {};
+    for (int i = 0; i < ESHIELD_MAX_CID_LEN; i++) {
+        if (i < scid_len)
+            client_scid[i] = p[i];
+    }
+    p += scid_len;
+
+    /* Parse VLQ Token Length */
+    __u8 tv0 = *p++;
+    __u32 token_len = tv0 & 0x3fU;
+    __u8 tv_type = tv0 >> 6;
+    if (tv_type == 1) {
+        if ((void *)(p + 1) > data_end)
+            return XDP_DROP;
+        token_len = ((__u32)(tv0 & 0x3fU) << 8) | (*p++);
+    } else if (tv_type >= 2) {
+        /* Token > 16KB is invalid in a single Initial */
+        st->token_invalid++;
+        return XDP_DROP;
+    }
+
+    __u32 cur_epoch = (__u32)(bpf_ktime_get_ns() >> ESHIELD_EPOCH_SHIFT);
+
+    if (token_len == 0) {
+        return emit_retry(ctx, cfg, keys, st, cur_epoch,
+                          odcid, dcid_len, client_scid, scid_len, ip->saddr);
+    }
+
+    if (token_len != ESHIELD_TOKEN_LEN || (void *)(p + ESHIELD_TOKEN_LEN) > data_end) {
+        st->token_invalid++;
+        return XDP_DROP;
+    }
+
+    struct eshield_token tok;
+    __builtin_memcpy(&tok, p, sizeof(tok));
+
+    if (tok.client_ip != ip->saddr || tok.odcid_len > ESHIELD_MAX_CID_LEN) {
+        st->token_invalid++;
+        return XDP_DROP;
+    }
+
+    __u64 expected = 0;
+    if (tok.epoch == cur_epoch) {
+        expected = token_mac(keys->k0, keys->k1, &tok);
+    } else if (keys->rot_epoch && tok.epoch + 1 == cur_epoch) {
+        expected = token_mac(keys->k0_prev, keys->k1_prev, &tok);
+    } else {
+        st->token_invalid++;
+        return XDP_DROP;
+    }
+
+    if (tok.mac != expected) {
+        st->token_invalid++;
+        return XDP_DROP;
+    }
+
+    if (cfg->enable_bloom && bloom_check_and_set(keys->active_bloom, tok.mac)) {
+        st->token_replay++;
+        return XDP_DROP;
+    }
+
+    st->token_valid++;
+    return XDP_PASS;
+}
+
+char _license[] SEC("license") = "GPL";
