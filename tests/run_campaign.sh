@@ -25,7 +25,7 @@ fi
 deploy_all() {
   echo "=== Deploying eShield + doq_server + afxdp_retry_proxy + quiche to $SERVER, $ATTACKER, $CLIENTS ==="
   ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
-    "sudo killall eshield doq_server afxdp_retry_proxy quiche-server 2>/dev/null || true; iface=\$(ip -o -4 addr show | awk '/${SRV_IP}/{print \$2; exit}'); [ -n \"\$iface\" ] && sudo ip link set \$iface xdp off 2>/dev/null || true; rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && make kmod && make -j\$(nproc) && gcc -O2 -Wall -Wextra -pthread backend/doq_server.c -o bin/doq_server -lngtcp2 -lngtcp2_crypto_gnutls -lgnutls && openssl ecparam -name prime256v1 -genkey -noout -out /tmp/doq_key.pem && openssl req -new -x509 -key /tmp/doq_key.pem -out /tmp/doq_cert.pem -days 365 -subj '/CN=${SRV_IP}' 2>/dev/null && sudo rmmod eshield_crypto 2>/dev/null || true; if [ ! -d /sys/module/eshield_crypto ]; then sudo insmod kmod/eshield_crypto.ko; fi; if [ ! -x ~/TurboRetry/server/receiver/quiche/quiche/target/release/quiche-server ]; then bash ~/eShield/scripts/setup_quiche.sh; fi"
+    "sudo killall eshield doq_server afxdp_retry_proxy quiche-server 2>/dev/null || true; iface=\$(ip -o -4 addr show | awk '/${SRV_IP}/{print \$2; exit}'); [ -n \"\$iface\" ] && sudo ip link set \$iface xdp off 2>/dev/null || true; sudo rm -rf /tmp/eshield_run && sudo mkdir -p /tmp/eshield_run && sudo chmod 777 /tmp/eshield_run; rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && make kmod && make -j\$(nproc) && gcc -O2 -Wall -Wextra -pthread backend/doq_server.c -o bin/doq_server -lngtcp2 -lngtcp2_crypto_gnutls -lgnutls && openssl ecparam -name prime256v1 -genkey -noout -out /tmp/eshield_run/doq_key.pem && openssl req -new -x509 -key /tmp/eshield_run/doq_key.pem -out /tmp/eshield_run/doq_cert.pem -days 365 -subj '/CN=${SRV_IP}' 2>/dev/null && sudo rmmod eshield_crypto 2>/dev/null || true; if [ ! -d /sys/module/eshield_crypto ]; then sudo insmod kmod/eshield_crypto.ko; fi; if [ ! -x ~/TurboRetry/server/receiver/quiche/quiche/target/release/quiche-server ]; then bash ~/eShield/scripts/setup_quiche.sh; fi"
   ssh -o ConnectTimeout=20 "jsoares@${ATTACKER}.utah.cloudlab.us" \
     "rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && mkdir -p bin && gcc -O2 -pthread tests/flood_quic.c -o bin/flood_quic"
   for h in $CLIENTS; do
@@ -77,15 +77,15 @@ run_point() {
     local qflags=""
     [ "$def" = "quiche_no_retry" ] && qflags="--no-retry"
     ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
-      "sudo systemctl stop knot 2>/dev/null || true; sudo killall doq_server 2>/dev/null || true; sudo setsid -f ${QUICHE_BIN}/quiche-server --listen ${SRV_IP}:${target_port} --root /tmp/h3_root --cert /tmp/h3_cert.pem --key /tmp/h3_key.pem $qflags </dev/null >/tmp/quiche.log 2>&1; sleep 0.5"
+      "sudo systemctl stop knot 2>/dev/null || true; sudo killall doq_server 2>/dev/null || true; sudo setsid -f ${QUICHE_BIN}/quiche-server --listen ${SRV_IP}:${target_port} --root /tmp/h3_root --cert /tmp/h3_cert.pem --key /tmp/h3_key.pem $qflags </dev/null >/tmp/eshield_run/quiche.log 2>&1; sleep 0.5"
   elif [[ "$def" == eshield_* ]] || [ "$def" = "doq_native" ]; then
     ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
-      "sudo systemctl stop knot 2>/dev/null || true; sudo killall doq_server 2>/dev/null || true; cd ~/eShield && sudo setsid -f ./bin/doq_server ${SRV_IP} ${target_port} /tmp/doq_cert.pem /tmp/doq_key.pem </dev/null >/tmp/doq.log 2>&1; sleep 0.5"
+      "sudo systemctl stop knot 2>/dev/null || true; sudo killall doq_server 2>/dev/null || true; cd ~/eShield && sudo setsid -f ./bin/doq_server ${SRV_IP} ${target_port} /tmp/eshield_run/doq_cert.pem /tmp/eshield_run/doq_key.pem </dev/null >/tmp/eshield_run/doq.log 2>&1; sleep 0.5"
   fi
 
   if [[ "$def" == afxdp_* ]]; then
     ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
-      "cd ~/eShield && sudo setsid -f ./bin/afxdp_retry_proxy $iface --port $target_port --queues $cores </dev/null >/tmp/afxdp.log 2>&1; sleep 1"
+      "cd ~/eShield && sudo setsid -f ./bin/afxdp_retry_proxy $iface --port $target_port --queues $cores </dev/null >/tmp/eshield_run/afxdp.log 2>&1; sleep 1"
   elif [[ "$def" == eshield_* ]]; then
     local flags="--port $target_port"
     if [ "$atk" = "short" ]; then
@@ -95,7 +95,7 @@ run_point() {
       flags="$flags --on-demand --model $model --rate-pps 5000"
     fi
     ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
-      "cd ~/eShield && sudo setsid -f ./bin/eshield $iface $flags </dev/null >/tmp/es.log 2>&1; sleep 1"
+      "cd ~/eShield && sudo setsid -f ./bin/eshield $iface $flags </dev/null >/tmp/eshield_run/es.log 2>&1; sleep 1"
   fi
 
   ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
@@ -149,10 +149,10 @@ EOF
 
   if [[ "$def" == eshield_* ]]; then
     es_stats=$(ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
-      "sudo killall -INT eshield 2>/dev/null || true; sleep 0.5; grep '\[eShield stats\]' /tmp/es.log | tail -n 1 | awk '{for(i=1;i<=NF;i++){split(\$i,a,\"=\"); m[a[1]]=a[2]}} END{printf \"%s,%s,%s,%s,%s,%s,%s,%s\", m[\"state\"],m[\"ml_evals\"],m[\"ml_avg_ns\"],m[\"retry_tx\"],m[\"token_valid\"],m[\"token_invalid\"],m[\"token_replay\"],m[\"short_dropped\"]}'")
+      "sudo killall -INT eshield 2>/dev/null || true; sleep 0.5; grep '\[eShield stats\]' /tmp/eshield_run/es.log | tail -n 1 | awk '{for(i=1;i<=NF;i++){split(\$i,a,\"=\"); m[a[1]]=a[2]}} END{printf \"%s,%s,%s,%s,%s,%s,%s,%s\", m[\"state\"],m[\"ml_evals\"],m[\"ml_avg_ns\"],m[\"retry_tx\"],m[\"token_valid\"],m[\"token_invalid\"],m[\"token_replay\"],m[\"short_dropped\"]}'")
   elif [[ "$def" == afxdp_* ]]; then
     es_stats=$(ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
-      "sudo killall -INT afxdp_retry_proxy 2>/dev/null || true; sleep 0.5; grep '\[AF_XDP stats\]' /tmp/afxdp.log | tail -n 1 | awk '{for(i=1;i<=NF;i++){split(\$i,a,\"=\"); m[a[1]]=a[2]}} END{printf \"AFXDP,0,0,%s,%s,%s,0,0\", m[\"retry_tx\"],m[\"token_valid\"],m[\"token_invalid\"]}'")
+      "sudo killall -INT afxdp_retry_proxy 2>/dev/null || true; sleep 0.5; grep '\[AF_XDP stats\]' /tmp/eshield_run/afxdp.log | tail -n 1 | awk '{for(i=1;i<=NF;i++){split(\$i,a,\"=\"); m[a[1]]=a[2]}} END{printf \"AFXDP,0,0,%s,%s,%s,0,0\", m[\"retry_tx\"],m[\"token_valid\"],m[\"token_invalid\"]}'")
   else
     es_stats="N/A,0,0,0,0,0,0,0"
   fi

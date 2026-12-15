@@ -50,6 +50,7 @@ PY
 echo "Building quiche-server and quiche-client (--release)..."
 cd quiche
 cargo build --release --bin quiche-server --bin quiche-client
+strip target/release/quiche-server target/release/quiche-client 2>/dev/null || true
 
 mkdir -p /tmp/h3_root
 echo "ok" > /tmp/h3_root/index.html
