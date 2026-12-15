@@ -40,6 +40,10 @@ if marker not in src:
         "if scid.len() != hdr.dcid.len() {",
         "if scid.len() != hdr.dcid.len() && hdr.dcid.len() != 16 {",
     )
+    src = src.replace(
+        "scid.copy_from_slice(&hdr.dcid);\n                }\n\n                let scid = quiche::ConnectionId::from_vec(scid.to_vec());",
+        "if scid.len() == hdr.dcid.len() {\n                        scid.copy_from_slice(&hdr.dcid);\n                    }\n                }\n\n                let scid = if hdr.token.as_ref().map_or(false, |t| t.len() == 37) {\n                    hdr.dcid.clone()\n                } else {\n                    quiche::ConnectionId::from_vec(scid.to_vec())\n                };",
+    )
     src = src.replace("setsockopt(sock.as_raw_fd(), TxTime, &config)?;", "setsockopt(sock, TxTime, &config)?;")
     src = src.replace(
         "                    peer_addr\n                );\n            },\n        }",
