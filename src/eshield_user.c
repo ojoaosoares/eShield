@@ -186,6 +186,10 @@ int main(int argc, char **argv)
         ml_fd = bpf_program__fd(skel->progs.eshield_ml_nn_tail);
     bpf_map_update_elem(bpf_map__fd(skel->maps.tail_progs), &zero, &ml_fd, BPF_ANY);
 
+    __u32 one = 1;
+    int retry_fd = bpf_program__fd(skel->progs.eshield_retry_tail);
+    bpf_map_update_elem(bpf_map__fd(skel->maps.tail_progs), &one, &retry_fd, BPF_ANY);
+
     struct eshield_keys keys = {
         .rot_epoch = 0,
         .active_bloom = 0,

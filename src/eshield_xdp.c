@@ -55,6 +55,23 @@ struct {
     __type(value, __u32);
 } tail_progs SEC(".maps");
 
+struct eshield_retry_scratch {
+    __u64 cur_epoch;
+    __be32 client_ip;
+    __u8 odcid_len;
+    __u8 client_scid_len;
+    __u8 pad[2];
+    __u8 odcid[ESHIELD_MAX_CID_LEN];
+    __u8 client_scid[ESHIELD_MAX_CID_LEN];
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct eshield_retry_scratch);
+} retry_scratch_map SEC(".maps");
+
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
     __uint(max_entries, 1);
@@ -171,15 +188,22 @@ static __always_inline int handle_short_header(const struct eshield_config *cfg,
     return XDP_DROP;
 }
 
-static __always_inline int emit_retry(struct xdp_md *ctx,
-                                      const struct eshield_config *cfg,
-                                      const struct eshield_keys *keys,
-                                      struct eshield_stats *st,
-                                      __u32 cur_epoch,
-                                      const __u8 *odcid, __u8 odcid_len,
-                                      const __u8 *client_scid, __u8 client_scid_len,
-                                      __be32 client_ip)
+SEC("xdp")
+int eshield_retry_tail(struct xdp_md *ctx)
 {
+    __u32 zero = 0;
+    const struct eshield_config *cfg = bpf_map_lookup_elem(&config_map, &zero);
+    const struct eshield_keys *keys = get_keys();
+    struct eshield_stats *st = bpf_map_lookup_elem(&stats_map, &zero);
+    struct eshield_retry_scratch *rs = bpf_map_lookup_elem(&retry_scratch_map, &zero);
+    if (!cfg || !keys || !st || !rs)
+        return XDP_PASS;
+
+    __u32 cur_epoch = (__u32)rs->cur_epoch;
+    __u8 odcid_len = rs->odcid_len;
+    __u8 client_scid_len = rs->client_scid_len;
+    __be32 client_ip = rs->client_ip;
+
     if (!bpf_ksym_exists(bpf_xdp_quic_retry_tag)) {
         st->crypto_fail++;
         return XDP_PASS;
@@ -198,7 +222,7 @@ static __always_inline int emit_retry(struct xdp_md *ctx,
     pseudo[p++] = odcid_len;
     for (int i = 0; i < ESHIELD_MAX_CID_LEN; i++) {
         if (i < odcid_len && p < sizeof(pseudo))
-            pseudo[p++] = odcid[i];
+            pseudo[p++] = rs->odcid[i];
     }
 
     __u32 r = 0;
@@ -213,7 +237,7 @@ static __always_inline int emit_retry(struct xdp_md *ctx,
     retry_buf[r++] = client_scid_len;
     for (int i = 0; i < ESHIELD_MAX_CID_LEN; i++) {
         if (i < client_scid_len && r < sizeof(retry_buf))
-            retry_buf[r++] = client_scid[i];
+            retry_buf[r++] = rs->client_scid[i];
     }
 
     /* Retry SCID = authenticated 16-byte eShield CID */
@@ -247,7 +271,7 @@ static __always_inline int emit_retry(struct xdp_md *ctx,
     };
     for (int i = 0; i < ESHIELD_MAX_CID_LEN; i++) {
         if (i < odcid_len)
-            tok.odcid[i] = odcid[i];
+            tok.odcid[i] = rs->odcid[i];
     }
     tok.mac = token_mac(keys->k0, keys->k1, &tok);
     __builtin_memcpy(&retry_buf[r], &tok, sizeof(tok));
@@ -600,8 +624,17 @@ int eshield_quic_xdp(struct xdp_md *ctx)
         /* In DRAINING, stop issuing new Retries so benign clients pay 0 RTT. */
         if (cfg->on_demand && st->state == ESHIELD_STATE_DRAINING)
             return XDP_PASS;
-        return emit_retry(ctx, cfg, keys, st, cur_epoch,
-                          odcid, dcid_len, client_scid, scid_len, client_ip);
+        struct eshield_retry_scratch *rs = bpf_map_lookup_elem(&retry_scratch_map, &zero);
+        if (!rs)
+            return XDP_PASS;
+        rs->cur_epoch = cur_epoch;
+        rs->client_ip = client_ip;
+        rs->odcid_len = dcid_len;
+        rs->client_scid_len = scid_len;
+        __builtin_memcpy(rs->odcid, odcid, ESHIELD_MAX_CID_LEN);
+        __builtin_memcpy(rs->client_scid, client_scid, ESHIELD_MAX_CID_LEN);
+        bpf_tail_call(ctx, &tail_progs, 1);
+        return XDP_PASS;
     }
 
     if (!has_tok) {
