@@ -104,8 +104,17 @@ static void build_dns_reply(const uint8_t *req, size_t req_len,
         return;
     }
 
+    size_t qend = 12;
+    while (qend < dlen && dns[qend] != 0)
+        qend += 1 + dns[qend];
+    qend += 5; /* root label (1B) + QTYPE (2B) + QCLASS (2B) */
+    if (qend > dlen || qend + 16 > sizeof(resp)) {
+        *out_len = 0;
+        return;
+    }
+
     uint8_t resp[512];
-    memcpy(resp, dns, dlen);
+    memcpy(resp, dns, qend);
     resp[2] = 0x81; /* QR=1, RD=1 */
     resp[3] = 0x80; /* RA=1, RCODE=0 (NOERROR) */
     resp[6] = 0x00;
@@ -116,7 +125,7 @@ static void build_dns_reply(const uint8_t *req, size_t req_len,
     resp[11] = 0x00;
 
     /* Answer pointing to QNAME at offset 0x0c (12): A record 10.10.1.3 */
-    size_t p = dlen;
+    size_t p = qend;
     uint8_t ans[16] = {
         0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
         0x0e, 0x10, 0x00, 0x04, 10, 10, 1, 3
@@ -166,18 +175,6 @@ static int acked_stream_data_offset_cb(ngtcp2_conn *conn, int64_t stream_id,
     (void)datalen;
     (void)user_data;
     (void)stream_user_data;
-    return 0;
-}
-
-static int alpn_select_cb(gnutls_session_t session, unsigned int htype,
-                          unsigned when, unsigned int incoming,
-                          const gnutls_datum_t *msg)
-{
-    (void)session;
-    (void)htype;
-    (void)when;
-    (void)incoming;
-    (void)msg;
     return 0;
 }
 
