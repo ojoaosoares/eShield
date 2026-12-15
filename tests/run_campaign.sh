@@ -44,9 +44,10 @@ server:
     rundir: "/run/knot"
     user: knot:knot
     listen-quic: ${SRV_IP}@${PORT}
-$( [ "$mode" = "afxdp" ] && echo "    xdp:
-      listen: ${SRV_IP}@${PORT}
-      quic: on" )
+$( [ "$mode" = "afxdp" ] && echo "
+xdp:
+    listen: ${SRV_IP}@${PORT}
+    quic: on" )
 
 zone:
   - domain: example.com
