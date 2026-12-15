@@ -20,18 +20,17 @@ QUICHE_BIN="\$HOME/TurboRetry/server/receiver/quiche/quiche/target/release"
 SSH_OPTS="-o ConnectTimeout=20 -o ControlMaster=auto -o ControlPath=/tmp/eshield_ssh_%h -o ControlPersist=120"
 
 if [ ! -f "$CSV" ]; then
-  echo "exp,defense,model,attack,cores,rep,client_qps,atk_pps,cpu_pct,state,ml_evals,ml_avg_ns,retry_tx,token_valid,token_invalid,token_replay,short_dropped" > "$CSV"
+  echo "exp,defense,model,attack,cores,rep,client_qps,p50_ms,p95_ms,atk_pps,cpu_pct,state,ml_evals,ml_avg_ns,retry_tx,token_valid,token_invalid,token_replay,short_dropped" > "$CSV"
 fi
 
 deploy_all() {
   echo "=== Deploying eShield + doq_server + afxdp_retry_proxy + quiche to $SERVER, $ATTACKER, $CLIENTS ==="
   ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
-    "sudo killall eshield doq_server afxdp_retry_proxy quiche-server 2>/dev/null || true; iface=\$(ip -o -4 addr show | awk '/${SRV_IP}/{print \$2; exit}'); [ -n \"\$iface\" ] && sudo ip link set \$iface xdp off 2>/dev/null || true; sudo rm -rf /tmp/eshield_run && sudo mkdir -p /tmp/eshield_run && sudo chmod 777 /tmp/eshield_run; rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && make kmod && make -j\$(nproc) && gcc -O2 -Wall -Wextra -pthread backend/doq_server.c -o bin/doq_server -lngtcp2 -lngtcp2_crypto_gnutls -lgnutls && gcc -O2 -Wall -Wextra -pthread tests/doq_bench.c -o bin/doq_bench -lngtcp2 -lngtcp2_crypto_gnutls -lgnutls && openssl ecparam -name prime256v1 -genkey -noout -out /tmp/eshield_run/doq_key.pem && openssl req -new -x509 -key /tmp/eshield_run/doq_key.pem -out /tmp/eshield_run/doq_cert.pem -days 365 -subj '/CN=${SRV_IP}' 2>/dev/null && sudo rmmod eshield_crypto 2>/dev/null || true; if [ ! -d /sys/module/eshield_crypto ]; then sudo insmod kmod/eshield_crypto.ko; fi; if [ ! -x ~/TurboRetry/server/receiver/quiche/quiche/target/release/quiche-server ]; then bash ~/eShield/scripts/setup_quiche.sh; fi"
+    "sudo killall eshield doq_server afxdp_retry_proxy quiche-server 2>/dev/null || true; iface=\$(ip -o -4 addr show | awk '/${SRV_IP}/{print \$2; exit}'); [ -n \"\$iface\" ] && sudo ip link set \$iface xdp off 2>/dev/null || true; sudo rm -rf /tmp/eshield_run && sudo mkdir -p /tmp/eshield_run && sudo chmod 777 /tmp/eshield_run; rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && make kmod && make -j\$(nproc) && gcc -O2 -Wall -Wextra -pthread backend/doq_server.c -o bin/doq_server -lngtcp2 -lngtcp2_crypto_gnutls -lgnutls && gcc -O2 -Wall -Wextra -pthread tests/doq_bench.c -o bin/doq_bench -lngtcp2 -lngtcp2_crypto_gnutls -lgnutls && openssl ecparam -name prime256v1 -genkey -noout -out /tmp/eshield_run/doq_key.pem && openssl req -new -x509 -key /tmp/eshield_run/doq_key.pem -out /tmp/eshield_run/doq_cert.pem -days 365 -subj '/CN=${SRV_IP}' 2>/dev/null && sudo rmmod eshield_crypto 2>/dev/null || true; if [ ! -d /sys/module/eshield_crypto ]; then sudo insmod kmod/eshield_crypto.ko; fi; if [ ! -x ~/TurboRetry/server/receiver/quiche/quiche/target/release/h3_bench ]; then bash ~/eShield/scripts/setup_quiche.sh; fi"
   ssh -o ConnectTimeout=20 "jsoares@${ATTACKER}.utah.cloudlab.us" \
     "rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && mkdir -p bin && gcc -O2 -pthread tests/flood_quic.c -o bin/flood_quic"
   for h in $CLIENTS; do
-    ssh -o ConnectTimeout=20 "jsoares@${h}.utah.cloudlab.us" "test -x /tmp/quiche-client" 2>/dev/null || \
-      scp -3 -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us:~/TurboRetry/server/receiver/quiche/quiche/target/release/quiche-client" "jsoares@${h}.utah.cloudlab.us:/tmp/quiche-client"
+    scp -3 -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us:~/TurboRetry/server/receiver/quiche/quiche/target/release/h3_bench" "jsoares@${h}.utah.cloudlab.us:/tmp/h3_bench"
     scp -3 -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us:~/eShield/bin/doq_bench" "jsoares@${h}.utah.cloudlab.us:/tmp/doq_bench"
   done
 }
@@ -124,33 +123,19 @@ run_point() {
   cli_tmp=$(mktemp)
   for h in $CLIENTS; do
     if [ "$is_h3" -eq 1 ]; then
-      ssh $SSH_OPTS "jsoares@${h}.utah.cloudlab.us" "bash -s" <<EOF >> "$cli_tmp" &
-tmp=\$(mktemp)
-END=\$((SECONDS + $DUR))
-for w in \$(seq 1 8); do
-  (
-    c=0
-    while [ \$SECONDS -lt \$END ]; do
-      if timeout 2 /tmp/quiche-client --no-verify "https://${SRV_IP}:${target_port}/index.html" 2>/dev/null | grep -q "ok"; then
-        c=\$((c+1))
-      fi
-    done
-    echo \$c >> "\$tmp"
-  ) &
-done
-wait
-awk -v d="$DUR" '{s+=\$1} END{printf "%.1f\n", s/d}' "\$tmp"
-rm -f "\$tmp"
-EOF
+      ssh $SSH_OPTS "jsoares@${h}.utah.cloudlab.us" \
+        "/tmp/h3_bench ${SRV_IP} ${target_port} ${DUR} 16 16" >> "$cli_tmp" &
     else
       ssh $SSH_OPTS "jsoares@${h}.utah.cloudlab.us" \
-        "/tmp/doq_bench ${SRV_IP} ${target_port} ${DUR} 16 16 | awk -F'qps=| ' '{print \$2}'" >> "$cli_tmp" &
+        "/tmp/doq_bench ${SRV_IP} ${target_port} ${DUR} 16 16" >> "$cli_tmp" &
     fi
   done
   wait
 
-  local qps atk_pps cpu_pct es_stats
-  qps=$(awk '{s+=$1} END{printf "%.1f", s+0}' "$cli_tmp")
+  local qps p50_ms p95_ms atk_pps cpu_pct es_stats
+  qps=$(awk '{for(i=1;i<=NF;i++) if($i~/^qps=/) {split($i,a,"="); s+=a[2]}} END{printf "%.1f", s+0}' "$cli_tmp")
+  p50_ms=$(awk '{for(i=1;i<=NF;i++) if($i~/^p50_ms=/) {split($i,a,"="); s+=a[2]; n++}} END{printf "%.2f", n?s/n:0}' "$cli_tmp")
+  p95_ms=$(awk '{for(i=1;i<=NF;i++) if($i~/^p95_ms=/) {split($i,a,"="); s+=a[2]; n++}} END{printf "%.2f", n?s/n:0}' "$cli_tmp")
   atk_pps=$(awk -F'pps=' 'NF>1{print $2+0}' "$atk_tmp" 2>/dev/null || echo 0)
   [ -z "$atk_pps" ] && atk_pps=0
   rm -f "$cli_tmp" "$atk_tmp"
@@ -168,7 +153,7 @@ EOF
     es_stats="N/A,0,0,0,0,0,0,0"
   fi
 
-  echo "$exp,$def,$model,$atk,$cores,$rep,$qps,$atk_pps,$cpu_pct,$es_stats" >> "$CSV"
+  echo "$exp,$def,$model,$atk,$cores,$rep,$qps,$p50_ms,$p95_ms,$atk_pps,$cpu_pct,$es_stats" >> "$CSV"
 }
 
 if [ "${SKIP_DEPLOY:-0}" -eq 0 ]; then

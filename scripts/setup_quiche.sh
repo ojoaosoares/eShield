@@ -4,6 +4,7 @@ set -euo pipefail
 [ -f "$HOME/.cargo/env" ] && source "$HOME/.cargo/env"
 export PATH="$HOME/.cargo/bin:$PATH"
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TURBORETRY_QUICHE_DIR="${TURBORETRY_QUICHE_DIR:-$HOME/TurboRetry/server/receiver/quiche}"
 
 if [ ! -d "$TURBORETRY_QUICHE_DIR" ]; then
@@ -20,6 +21,7 @@ fi
 
 cp -f quiche-server.rs quiche/apps/src/bin/quiche-server.rs
 cp -f Cargo.toml quiche/apps/Cargo.toml
+cp -f "$SCRIPT_DIR/h3_bench.rs" quiche/apps/src/bin/h3_bench.rs
 
 python3 - <<'PY'
 from pathlib import Path
@@ -51,10 +53,10 @@ else:
     print("quiche-server.rs already patched.")
 PY
 
-echo "Building quiche-server and quiche-client (--release)..."
+echo "Building quiche-server, quiche-client, and h3_bench (--release)..."
 cd quiche
-cargo build --release --bin quiche-server --bin quiche-client
-strip target/release/quiche-server target/release/quiche-client 2>/dev/null || true
+cargo build --release --bin quiche-server --bin quiche-client --bin h3_bench
+strip target/release/quiche-server target/release/quiche-client target/release/h3_bench 2>/dev/null || true
 
 mkdir -p /tmp/h3_root
 echo "ok" > /tmp/h3_root/index.html

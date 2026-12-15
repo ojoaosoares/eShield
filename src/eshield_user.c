@@ -55,9 +55,20 @@ static void rand_keys(__u32 *k0, __u32 *k1)
 
 static void clear_bloom_map(int map_fd)
 {
-    __u64 zero = 0;
-    for (__u32 i = 0; i < ESHIELD_BLOOM_WORDS; i++)
-        bpf_map_update_elem(map_fd, &i, &zero, BPF_ANY);
+    static __u32 keys[ESHIELD_BLOOM_WORDS];
+    static __u64 zeros[ESHIELD_BLOOM_WORDS];
+    static int init = 0;
+    if (!init) {
+        for (__u32 i = 0; i < ESHIELD_BLOOM_WORDS; i++)
+            keys[i] = i;
+        init = 1;
+    }
+    __u32 cnt = ESHIELD_BLOOM_WORDS;
+    if (bpf_map_update_batch(map_fd, keys, zeros, &cnt, NULL) != 0) {
+        __u64 zero = 0;
+        for (__u32 i = 0; i < ESHIELD_BLOOM_WORDS; i++)
+            bpf_map_update_elem(map_fd, &i, &zero, BPF_ANY);
+    }
 }
 
 static void print_stats(int map_fd, __u8 on_demand)

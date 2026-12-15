@@ -65,7 +65,9 @@ struct thread_ctx {
     struct conn_slot slots[MAX_SLOTS];
     uint64_t ok_cnt;
     uint64_t err_cnt;
-    uint64_t lat_sum_ns;
+    uint64_t *lats_us;
+    size_t lats_cap;
+    size_t lats_len;
 };
 
 static uint64_t now_ns(void)
@@ -284,6 +286,10 @@ static void *bench_worker(void *arg)
     gnutls_certificate_allocate_credentials(&t->cred);
     t->ep = epoll_create1(0);
 
+    t->lats_cap = 16384;
+    t->lats_us = malloc(t->lats_cap * sizeof(uint64_t));
+    t->lats_len = 0;
+
     uint64_t t_end = now_ns() + (uint64_t)t->cfg->duration_s * 1000000000ULL;
     uint64_t ts = now_ns();
     for (int i = 0; i < t->cfg->conns_per_thread; i++) {
@@ -319,7 +325,12 @@ static void *bench_worker(void *arg)
                 }
                 if (s->done) {
                     t->ok_cnt++;
-                    t->lat_sum_ns += (ts - s->start_ns);
+                    if (t->lats_len == t->lats_cap) {
+                        t->lats_cap *= 2;
+                        t->lats_us = realloc(t->lats_us, t->lats_cap * sizeof(uint64_t));
+                    }
+                    if (t->lats_us)
+                        t->lats_us[t->lats_len++] = (ts - s->start_ns) / 1000ULL;
                     close_slot(t, s);
                     if (open_slot(t, s, ts) == 0)
                         flush_slot(s, ts);
@@ -351,6 +362,13 @@ static void *bench_worker(void *arg)
     close(t->ep);
     gnutls_certificate_free_credentials(t->cred);
     return NULL;
+}
+
+static int cmp_u64(const void *a, const void *b)
+{
+    uint64_t va = *(const uint64_t *)a;
+    uint64_t vb = *(const uint64_t *)b;
+    return (va > vb) - (va < vb);
 }
 
 int main(int argc, char **argv)
@@ -385,18 +403,35 @@ int main(int argc, char **argv)
         pthread_create(&th[i], NULL, bench_worker, &tctx[i]);
     }
 
-    uint64_t ok = 0, err = 0, lat = 0;
+    uint64_t ok = 0, err = 0;
+    size_t tot_lats = 0;
     for (int i = 0; i < cfg.threads; i++) {
         pthread_join(th[i], NULL);
         ok += tctx[i].ok_cnt;
         err += tctx[i].err_cnt;
-        lat += tctx[i].lat_sum_ns;
+        tot_lats += tctx[i].lats_len;
     }
 
+    uint64_t *all_lats = tot_lats ? malloc(tot_lats * sizeof(uint64_t)) : NULL;
+    size_t off = 0;
+    for (int i = 0; i < cfg.threads; i++) {
+        if (all_lats && tctx[i].lats_len) {
+            memcpy(all_lats + off, tctx[i].lats_us, tctx[i].lats_len * sizeof(uint64_t));
+            off += tctx[i].lats_len;
+        }
+        free(tctx[i].lats_us);
+    }
+    double p50_ms = 0.0, p95_ms = 0.0;
+    if (all_lats && off > 0) {
+        qsort(all_lats, off, sizeof(uint64_t), cmp_u64);
+        p50_ms = (double)all_lats[off / 2] / 1000.0;
+        p95_ms = (double)all_lats[(off * 95) / 100] / 1000.0;
+    }
+    free(all_lats);
+
     double qps = (double)ok / (double)cfg.duration_s;
-    double avg_ms = ok ? ((double)lat / (double)ok) / 1e6 : 0.0;
-    printf("qps=%.1f ok=%llu err=%llu avg_ms=%.2f\n",
-           qps, (unsigned long long)ok, (unsigned long long)err, avg_ms);
+    printf("qps=%.1f ok=%llu err=%llu p50_ms=%.2f p95_ms=%.2f\n",
+           qps, (unsigned long long)ok, (unsigned long long)err, p50_ms, p95_ms);
     free(tctx);
     return 0;
 }
