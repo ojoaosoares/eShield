@@ -91,7 +91,7 @@ run_point() {
       "sudo systemctl stop knot 2>/dev/null || true; sudo killall knotd doq_server 2>/dev/null || true; sudo setsid -f ${QUICHE_BIN}/quiche-server --listen ${SRV_IP}:${target_port} --root /tmp/h3_root --cert /tmp/h3_cert.pem --key /tmp/h3_key.pem $qflags </dev/null >/tmp/eshield_run/quiche.log 2>&1; sleep 0.5"
   elif [[ "$def" == eshield_knot_* ]]; then
     ssh $SSH_OPTS "jsoares@${SERVER}.utah.cloudlab.us" \
-      "sudo systemctl stop knot 2>/dev/null || true; sudo killall knotd doq_server 2>/dev/null || true; sudo mkdir -p /run/knot /usr/local/var/lib/knot && sudo chown -R knot:knot /run/knot /usr/local/var/lib/knot && sudo setsid -f \$HOME/knot-dns/src/knotd -c /etc/knot/knot.conf </dev/null >/tmp/eshield_run/knot_patched.log 2>&1; sleep 0.8"
+      "sudo systemctl stop knot 2>/dev/null || true; sudo killall knotd doq_server 2>/dev/null || true; sudo mkdir -p /run/knot /usr/local/var/lib/knot && sudo chown -R knot:knot /run/knot /usr/local/var/lib/knot && KNOT_BIN=\$HOME/knot-dns/src/knotd; sudo setsid -f \$KNOT_BIN -c /etc/knot/knot.conf </dev/null >/tmp/eshield_run/knot_patched.log 2>&1; sleep 0.8"
   elif [[ "$def" == eshield_* ]] || [ "$def" = "doq_native" ]; then
     ssh $SSH_OPTS "jsoares@${SERVER}.utah.cloudlab.us" \
       "sudo systemctl stop knot 2>/dev/null || true; sudo killall knotd doq_server 2>/dev/null || true; cd ~/eShield && sudo setsid -f ./bin/doq_server ${SRV_IP} ${target_port} /tmp/eshield_run/doq_cert.pem /tmp/eshield_run/doq_key.pem </dev/null >/tmp/eshield_run/doq.log 2>&1; sleep 0.5"
