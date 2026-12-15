@@ -107,7 +107,7 @@ run_point() {
       flags="$flags --enforce-cid"
     fi
     if [[ "$def" == *_ondemand ]] || [ "$def" = "eshield_on_demand" ]; then
-      flags="$flags --on-demand --model $model --rate-pps 5000"
+      flags="$flags --on-demand --model $model --rate-pps 100000"
     fi
     ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
       "cd ~/eShield && sudo setsid -f ./bin/eshield $iface $flags </dev/null >/tmp/eshield_run/es.log 2>&1; sleep 1"
