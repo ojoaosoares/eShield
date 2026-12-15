@@ -27,7 +27,7 @@ trap cleanup EXIT
 make -C kmod >/dev/null
 make -j"$(nproc)" >/dev/null
 
-if ! lsmod | grep -q "^eshield_crypto"; then
+if [ ! -d /sys/module/eshield_crypto ]; then
   insmod kmod/eshield_crypto.ko
 fi
 
