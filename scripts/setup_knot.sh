@@ -23,5 +23,5 @@ fi
 if [ ! -f Makefile ]; then
     ./configure --enable-quic=embedded --disable-documentation
 fi
-make -j"$(nproc)" src/knotd
+make -j"$(nproc)"
 echo "Built patched knotd: $KNOT_DIR/src/knotd"
