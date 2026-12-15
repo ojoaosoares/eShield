@@ -56,14 +56,15 @@ struct worker_ctx {
     int id;
     const char *bind_ip;
     uint16_t port;
+    const char *cert_file;
+    const char *key_file;
+    gnutls_certificate_credentials_t cred;
     int udp_fd;
     struct sockaddr_storage local_addr;
     socklen_t local_addr_len;
     struct quic_conn conns[MAX_CONNS];
     uint32_t rng;
 };
-
-static gnutls_certificate_credentials_t cred;
 
 static uint64_t timestamp_ns(void)
 {
@@ -330,7 +331,7 @@ static struct quic_conn *create_conn(struct worker_ctx *w, const ngtcp2_pkt_hd *
         NULL);
     gnutls_datum_t alpn = { (unsigned char *)"doq", 3 };
     gnutls_alpn_set_protocols(c->session, &alpn, 1, GNUTLS_ALPN_MANDATORY);
-    gnutls_credentials_set(c->session, GNUTLS_CRD_CERTIFICATE, cred);
+    gnutls_credentials_set(c->session, GNUTLS_CRD_CERTIFICATE, w->cred);
 
     c->conn_ref.get_conn = get_conn_cb;
     c->conn_ref.user_data = c;
@@ -374,6 +375,12 @@ static void flush_conn(struct worker_ctx *w, struct quic_conn *c, uint64_t ts)
 static void *worker_thread(void *arg)
 {
     struct worker_ctx *w = arg;
+    if (gnutls_certificate_allocate_credentials(&w->cred) != 0 ||
+        gnutls_certificate_set_x509_key_file(w->cred, w->cert_file, w->key_file,
+                                             GNUTLS_X509_FMT_PEM) != 0) {
+        fprintf(stderr, "Worker %d failed to load cert/key\n", w->id);
+        return NULL;
+    }
     w->udp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
     int one = 1;
     setsockopt(w->udp_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -456,12 +463,6 @@ int main(int argc, char **argv)
     if (nthreads > 64) nthreads = 64;
 
     gnutls_global_init();
-    if (gnutls_certificate_allocate_credentials(&cred) != 0 ||
-        gnutls_certificate_set_x509_key_file(cred, cert_file, key_file,
-                                             GNUTLS_X509_FMT_PEM) != 0) {
-        fprintf(stderr, "Failed to load cert/key (%s, %s)\n", cert_file, key_file);
-        return 1;
-    }
 
     printf("eShield cooperative DoQ server listening on %s:%u (%d threads, SO_REUSEPORT)\n",
            bind_ip, port, nthreads);
@@ -473,6 +474,8 @@ int main(int argc, char **argv)
         workers[i].id = i;
         workers[i].bind_ip = bind_ip;
         workers[i].port = port;
+        workers[i].cert_file = cert_file;
+        workers[i].key_file = key_file;
         workers[i].rng = 0x9e3779b9U ^ (uint32_t)(i + 1) * 0x85ebca6bU;
         pthread_create(&th[i], NULL, worker_thread, &workers[i]);
     }
