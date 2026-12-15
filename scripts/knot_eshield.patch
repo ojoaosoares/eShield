@@ -1,0 +1,47 @@
+diff --git a/src/libknot/quic/quic.c b/src/libknot/quic/quic.c
+index 5e447e7..7955a9c 100644
+--- a/src/libknot/quic/quic.c
++++ b/src/libknot/quic/quic.c
+@@ -43,7 +43,7 @@
+ #include "libknot/error.h"
+ #include "libknot/wire.h"
+ 
+-#define SERVER_DEFAULT_SCIDLEN 18
++#define SERVER_DEFAULT_SCIDLEN 16
+ 
+ #define QUIC_DEFAULT_VERSION "-VERS-ALL:+VERS-TLS1.3"
+ #define QUIC_DEFAULT_GROUPS  "-GROUP-ALL:+GROUP-X25519:+GROUP-SECP256R1:+GROUP-SECP384R1:+GROUP-SECP521R1"
+@@ -970,7 +970,15 @@ int knot_quic_handle(knot_quic_table_t *table, knot_quic_reply_t *reply,
+ 			goto finish;
+ 		}
+ 
+-		if (header.tokenlen > 0) {
++		if (header.tokenlen == 37) {
++			/* eShield 37B cooperative Retry Token */
++			uint8_t odcid_len = header.token[8];
++			if (odcid_len > NGTCP2_MAX_CIDLEN) {
++				ret = KNOT_EOK;
++				goto finish;
++			}
++			ngtcp2_cid_init(&odcid, header.token + 9, odcid_len);
++		} else if (header.tokenlen > 0) {
+ 			ret = ngtcp2_crypto_verify_retry_token(
+ 				&odcid, header.token, header.tokenlen,
+ 				(const uint8_t *)table->hash_secret,
+@@ -987,10 +995,12 @@ int knot_quic_handle(knot_quic_table_t *table, knot_quic_reply_t *reply,
+ 			memcpy(&odcid, &dcid, sizeof(odcid));
+ 		}
+ 
+-		// server chooses his CID to his liking
+-		if (!init_unique_cid(&dcid, 0, table)) {
+-			ret = KNOT_ERROR;
+-			goto finish;
++		// server chooses his CID to his liking (or reuses eShield 16B RSCID)
++		if (header.tokenlen != 37 || dcid.datalen != SERVER_DEFAULT_SCIDLEN) {
++			if (!init_unique_cid(&dcid, 0, table)) {
++				ret = KNOT_ERROR;
++				goto finish;
++			}
+ 		}
+ 
+ 		conn = quic_table_add(NULL, &dcid, table);
