@@ -255,8 +255,8 @@ static __always_inline int emit_retry(struct xdp_md *ctx,
 
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
-    long cur_len = (long)data_end - (long)data;
-    __s32 delta = (__s32)((long)new_pkt_len - cur_len);
+    volatile __s64 cur_len = (__s64)((long)data_end - (long)data);
+    __s32 delta = (__s32)((__s64)new_pkt_len - cur_len);
     if (bpf_xdp_adjust_tail(ctx, delta))
         return XDP_DROP;
 
