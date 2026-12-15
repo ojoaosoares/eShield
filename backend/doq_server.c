@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * doq_server.c — Minimal cooperative DNS-over-QUIC (RFC 9250) server
+ * using libngtcp2 + GnuTLS. Extracts ODCID from eShield's 37-byte Retry
+ * Token so TLS 1.3 Transport Parameters match RFC 9000 Section 7.3.
+ */
+
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <gnutls/gnutls.h>
+#include <netinet/in.h>
+#include <ngtcp2/ngtcp2.h>
+#include <ngtcp2/ngtcp2_crypto.h>
+#include <ngtcp2/ngtcp2_crypto_gnutls.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "../include/eshield.h"
+
+#define MAX_CONNS 4096
+#define MAX_PKT   1500
+
+struct stream_buf {
+    int64_t stream_id;
+    uint8_t in[512];
+    size_t in_len;
+    uint8_t out[512];
+    size_t out_len;
+    size_t out_off;
+    int fin_rx;
+    int active;
+};
+
+struct quic_conn {
+    ngtcp2_conn *conn;
+    ngtcp2_crypto_conn_ref conn_ref;
+    gnutls_session_t session;
+    struct sockaddr_storage peer;
+    socklen_t peer_len;
+    uint8_t scid[NGTCP2_MAX_CIDLEN];
+    size_t scid_len;
+    struct stream_buf strm;
+    int in_use;
+};
+
+static struct quic_conn conns[MAX_CONNS];
+static gnutls_certificate_credentials_t cred;
+static int udp_fd = -1;
+static struct sockaddr_storage local_addr;
+static socklen_t local_addr_len;
+
+static uint64_t timestamp_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static ngtcp2_conn *get_conn_cb(ngtcp2_crypto_conn_ref *ref)
+{
+    struct quic_conn *c = ref->user_data;
+    return c->conn;
+}
+
+static void rand_cb(uint8_t *dest, size_t destlen, const ngtcp2_rand_ctx *ctx)
+{
+    (void)ctx;
+    for (size_t i = 0; i < destlen; i++)
+        dest[i] = (uint8_t)rand();
+}
+
+static int get_new_connection_id_cb(ngtcp2_conn *conn, ngtcp2_cid *cid,
+                                    uint8_t *token, size_t cidlen, void *user_data)
+{
+    (void)conn;
+    (void)user_data;
+    for (size_t i = 0; i < cidlen; i++)
+        cid->data[i] = (uint8_t)rand();
+    cid->datalen = cidlen;
+    for (size_t i = 0; i < NGTCP2_STATELESS_RESET_TOKENLEN; i++)
+        token[i] = (uint8_t)rand();
+    return 0;
+}
+
+/* Build minimal RFC 9250 DoQ response (2B len + DNS A=10.10.1.3) for any query. */
+static void build_dns_reply(const uint8_t *req, size_t req_len,
+                            uint8_t *out, size_t *out_len)
+{
+    if (req_len < 14) {
+        *out_len = 0;
+        return;
+    }
+    const uint8_t *dns = req + 2;
+    size_t dlen = req_len - 2;
+    if (dlen < 12 || dlen > 256) {
+        *out_len = 0;
+        return;
+    }
+
+    uint8_t resp[512];
+    memcpy(resp, dns, dlen);
+    resp[2] = 0x81; /* QR=1, RD=1 */
+    resp[3] = 0x80; /* RA=1, RCODE=0 (NOERROR) */
+    resp[6] = 0x00;
+    resp[7] = 0x01; /* ANCOUNT = 1 */
+    resp[8] = 0x00;
+    resp[9] = 0x00;
+    resp[10] = 0x00;
+    resp[11] = 0x00;
+
+    /* Answer pointing to QNAME at offset 0x0c (12): A record 10.10.1.3 */
+    size_t p = dlen;
+    uint8_t ans[16] = {
+        0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        0x0e, 0x10, 0x00, 0x04, 10, 10, 1, 3
+    };
+    memcpy(resp + p, ans, sizeof(ans));
+    p += sizeof(ans);
+
+    out[0] = (uint8_t)(p >> 8);
+    out[1] = (uint8_t)(p & 0xff);
+    memcpy(out + 2, resp, p);
+    *out_len = p + 2;
+}
+
+static int recv_stream_data_cb(ngtcp2_conn *conn, uint32_t flags,
+                               int64_t stream_id, uint64_t offset,
+                               const uint8_t *data, size_t datalen,
+                               void *user_data, void *stream_user_data)
+{
+    (void)conn;
+    (void)offset;
+    (void)stream_user_data;
+    struct quic_conn *c = user_data;
+    if (!c->strm.active || c->strm.stream_id != stream_id) {
+        memset(&c->strm, 0, sizeof(c->strm));
+        c->strm.stream_id = stream_id;
+        c->strm.active = 1;
+    }
+    if (c->strm.in_len + datalen <= sizeof(c->strm.in)) {
+        memcpy(c->strm.in + c->strm.in_len, data, datalen);
+        c->strm.in_len += datalen;
+    }
+    if (flags & NGTCP2_STREAM_DATA_FLAG_FIN) {
+        c->strm.fin_rx = 1;
+        build_dns_reply(c->strm.in, c->strm.in_len, c->strm.out, &c->strm.out_len);
+        c->strm.out_off = 0;
+    }
+    return 0;
+}
+
+static int acked_stream_data_offset_cb(ngtcp2_conn *conn, int64_t stream_id,
+                                       uint64_t offset, uint64_t datalen,
+                                       void *user_data, void *stream_user_data)
+{
+    (void)conn;
+    (void)stream_id;
+    (void)offset;
+    (void)datalen;
+    (void)user_data;
+    (void)stream_user_data;
+    return 0;
+}
+
+static int alpn_select_cb(gnutls_session_t session, unsigned int htype,
+                          unsigned when, unsigned int incoming,
+                          const gnutls_datum_t *msg)
+{
+    (void)session;
+    (void)htype;
+    (void)when;
+    (void)incoming;
+    (void)msg;
+    return 0;
+}
+
+static void free_conn(struct quic_conn *c)
+{
+    if (!c->in_use)
+        return;
+    if (c->conn)
+        ngtcp2_conn_del(c->conn);
+    if (c->session)
+        gnutls_deinit(c->session);
+    memset(c, 0, sizeof(*c));
+}
+
+static struct quic_conn *find_conn(const uint8_t *dcid, size_t dcid_len)
+{
+    for (int i = 0; i < MAX_CONNS; i++) {
+        if (conns[i].in_use && conns[i].scid_len == dcid_len &&
+            memcmp(conns[i].scid, dcid, dcid_len) == 0)
+            return &conns[i];
+    }
+    return NULL;
+}
+
+static struct quic_conn *create_conn(const ngtcp2_pkt_hd *hd,
+                                     const struct sockaddr *peer,
+                                     socklen_t peer_len)
+{
+    struct quic_conn *c = NULL;
+    for (int i = 0; i < MAX_CONNS; i++) {
+        if (!conns[i].in_use) {
+            c = &conns[i];
+            break;
+        }
+    }
+    if (!c)
+        return NULL;
+
+    memset(c, 0, sizeof(*c));
+    c->in_use = 1;
+    memcpy(&c->peer, peer, peer_len);
+    c->peer_len = peer_len;
+
+    ngtcp2_cid scid;
+    scid.datalen = 16;
+    for (size_t i = 0; i < scid.datalen; i++)
+        scid.data[i] = (uint8_t)rand();
+    memcpy(c->scid, scid.data, scid.datalen);
+    c->scid_len = scid.datalen;
+
+    ngtcp2_callbacks cb = {
+        .recv_client_initial = ngtcp2_crypto_recv_client_initial_cb,
+        .recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb,
+        .encrypt = ngtcp2_crypto_encrypt_cb,
+        .decrypt = ngtcp2_crypto_decrypt_cb,
+        .hp_mask = ngtcp2_crypto_hp_mask_cb,
+        .recv_stream_data = recv_stream_data_cb,
+        .acked_stream_data_offset = acked_stream_data_offset_cb,
+        .get_new_connection_id = get_new_connection_id_cb,
+        .update_key = ngtcp2_crypto_update_key_cb,
+        .delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb,
+        .delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb,
+        .get_path_challenge_data = ngtcp2_crypto_get_path_challenge_data_cb,
+        .rand = rand_cb,
+    };
+
+    ngtcp2_settings settings;
+    ngtcp2_settings_default(&settings);
+    settings.initial_ts = timestamp_ns();
+
+    ngtcp2_transport_params params;
+    ngtcp2_transport_params_default(&params);
+    params.initial_max_streams_bidi = 100;
+    params.initial_max_streams_uni = 100;
+    params.initial_max_data = 1048576;
+    params.initial_max_stream_data_bidi_local = 262144;
+    params.initial_max_stream_data_bidi_remote = 262144;
+    params.initial_max_stream_data_uni = 262144;
+    params.max_idle_timeout = 10 * NGTCP2_SECONDS;
+
+    /* Cooperative eShield Retry Token ODCID extraction! */
+    if (hd->tokenlen == sizeof(struct eshield_token)) {
+        const struct eshield_token *tok = (const struct eshield_token *)hd->token;
+        if (tok->odcid_len <= NGTCP2_MAX_CIDLEN) {
+            ngtcp2_cid_init(&params.original_dcid, tok->odcid, tok->odcid_len);
+            params.original_dcid_present = 1;
+            params.retry_scid = hd->dcid;
+            params.retry_scid_present = 1;
+        }
+    } else {
+        params.original_dcid = hd->dcid;
+        params.original_dcid_present = 1;
+    }
+
+    ngtcp2_path path = {
+        .local = { .addr = (struct sockaddr *)&local_addr, .addrlen = local_addr_len },
+        .remote = { .addr = (struct sockaddr *)peer, .addrlen = peer_len },
+    };
+
+    if (ngtcp2_conn_server_new(&c->conn, &hd->scid, &scid, &path, hd->version,
+                               &cb, &settings, &params, NULL, c) != 0) {
+        free_conn(c);
+        return NULL;
+    }
+
+    if (gnutls_init(&c->session, GNUTLS_SERVER | GNUTLS_ENABLE_EARLY_DATA |
+                    GNUTLS_NO_AUTO_SEND_TICKET) != 0) {
+        free_conn(c);
+        return NULL;
+    }
+
+    gnutls_datum_t alpn = { (unsigned char *)"doq", 3 };
+    gnutls_alpn_set_protocols(c->session, &alpn, 1, GNUTLS_ALPN_MANDATORY);
+    gnutls_credentials_set(c->session, GNUTLS_CRD_CERTIFICATE, cred);
+    gnutls_handshake_set_hook_function(c->session, GNUTLS_HANDSHAKE_ANY,
+                                       GNUTLS_HOOK_PRE, alpn_select_cb);
+
+    c->conn_ref.get_conn = get_conn_cb;
+    c->conn_ref.user_data = c;
+    gnutls_session_set_ptr(c->session, &c->conn_ref);
+    ngtcp2_crypto_gnutls_configure_server_session(c->session);
+    ngtcp2_conn_set_tls_native_handle(c->conn, c->session);
+    return c;
+}
+
+static void flush_conn(struct quic_conn *c)
+{
+    uint8_t out[MAX_PKT];
+    ngtcp2_path_storage ps;
+    ngtcp2_path_storage_zero(&ps);
+    ngtcp2_pkt_info pi;
+    uint64_t ts = timestamp_ns();
+
+    for (;;) {
+        ngtcp2_ssize nwrite = 0;
+        if (c->strm.active && c->strm.fin_rx && c->strm.out_off < c->strm.out_len) {
+            ngtcp2_vec vec = {
+                .base = c->strm.out + c->strm.out_off,
+                .len = c->strm.out_len - c->strm.out_off,
+            };
+            ngtcp2_ssize ndata = 0;
+            nwrite = ngtcp2_conn_writev_stream(
+                c->conn, &ps.path, &pi, out, sizeof(out), &ndata,
+                NGTCP2_WRITE_STREAM_FLAG_FIN, c->strm.stream_id, &vec, 1, ts);
+            if (ndata > 0)
+                c->strm.out_off += (size_t)ndata;
+        } else {
+            nwrite = ngtcp2_conn_write_pkt(c->conn, &ps.path, &pi, out, sizeof(out), ts);
+        }
+
+        if (nwrite <= 0)
+            break;
+        sendto(udp_fd, out, (size_t)nwrite, 0,
+               (struct sockaddr *)&c->peer, c->peer_len);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    const char *bind_ip = argc >= 2 ? argv[1] : "0.0.0.0";
+    uint16_t port = argc >= 3 ? (uint16_t)atoi(argv[2]) : 853;
+    const char *cert_file = argc >= 4 ? argv[3] : "/tmp/doq_cert.pem";
+    const char *key_file = argc >= 5 ? argv[4] : "/tmp/doq_key.pem";
+
+    srand((unsigned int)time(NULL));
+    gnutls_global_init();
+    if (gnutls_certificate_allocate_credentials(&cred) != 0 ||
+        gnutls_certificate_set_x509_key_file(cred, cert_file, key_file,
+                                             GNUTLS_X509_FMT_PEM) != 0) {
+        fprintf(stderr, "Failed to load cert/key (%s, %s)\n", cert_file, key_file);
+        return 1;
+    }
+
+    udp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_in sin = {
+        .sin_family = AF_INET,
+        .sin_port = htons(port),
+    };
+    inet_pton(AF_INET, bind_ip, &sin.sin_addr);
+    if (bind(udp_fd, (struct sockaddr *)&sin, sizeof(sin)) < 0) {
+        perror("bind");
+        return 1;
+    }
+    memcpy(&local_addr, &sin, sizeof(sin));
+    local_addr_len = sizeof(sin);
+
+    int ep = epoll_create1(0);
+    struct epoll_event ev = { .events = EPOLLIN, .data.fd = udp_fd };
+    epoll_ctl(ep, EPOLL_CTL_ADD, udp_fd, &ev);
+
+    printf("eShield cooperative DoQ server listening on %s:%u\n", bind_ip, port);
+    fflush(stdout);
+
+    struct epoll_event events[16];
+    uint8_t buf[MAX_PKT];
+    for (;;) {
+        int nfds = epoll_wait(ep, events, 16, 100);
+        for (int e = 0; e < nfds; e++) {
+            for (;;) {
+                struct sockaddr_storage peer;
+                socklen_t plen = sizeof(peer);
+                ssize_t n = recvfrom(udp_fd, buf, sizeof(buf), 0,
+                                     (struct sockaddr *)&peer, &plen);
+                if (n <= 0)
+                    break;
+
+                ngtcp2_version_cid vc;
+                if (ngtcp2_pkt_decode_version_cid(&vc, buf, (size_t)n, 16) < 0)
+                    continue;
+
+                struct quic_conn *c = find_conn(vc.dcid, vc.dcidlen);
+                if (!c) {
+                    if (!(buf[0] & 0x80))
+                        continue;
+                    ngtcp2_pkt_hd hd;
+                    if (ngtcp2_pkt_decode_hd_long(&hd, buf, (size_t)n) < 0)
+                        continue;
+                    if (hd.type != NGTCP2_PKT_INITIAL)
+                        continue;
+                    c = create_conn(&hd, (struct sockaddr *)&peer, plen);
+                    if (!c)
+                        continue;
+                }
+
+                ngtcp2_path path = {
+                    .local = { .addr = (struct sockaddr *)&local_addr, .addrlen = local_addr_len },
+                    .remote = { .addr = (struct sockaddr *)&peer, .addrlen = plen },
+                };
+                ngtcp2_pkt_info pi = {};
+                if (ngtcp2_conn_read_pkt(c->conn, &path, &pi, buf, (size_t)n,
+                                         timestamp_ns()) != 0) {
+                    free_conn(c);
+                    continue;
+                }
+                flush_conn(c);
+            }
+        }
+    }
+    return 0;
+}
