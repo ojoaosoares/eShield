@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * doq_server.c — Minimal cooperative DNS-over-QUIC (RFC 9250) server
- * using libngtcp2 + GnuTLS. Extracts ODCID from eShield's 37-byte Retry
+ * doq_server.c — Multi-threaded SO_REUSEPORT cooperative DNS-over-QUIC (RFC 9250)
+ * server using libngtcp2 + GnuTLS. Extracts ODCID from eShield's 37-byte Retry
  * Token so TLS 1.3 Transport Parameters match RFC 9000 Section 7.3.
  */
 
@@ -13,6 +13,7 @@
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
 #include <ngtcp2/ngtcp2_crypto_gnutls.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,7 +25,7 @@
 
 #include "../include/eshield.h"
 
-#define MAX_CONNS 4096
+#define MAX_CONNS 2048
 #define MAX_PKT   1500
 
 struct stream_buf {
@@ -47,20 +48,38 @@ struct quic_conn {
     uint8_t scid[NGTCP2_MAX_CIDLEN];
     size_t scid_len;
     struct stream_buf strm;
+    uint64_t last_ts;
     int in_use;
 };
 
-static struct quic_conn conns[MAX_CONNS];
+struct worker_ctx {
+    int id;
+    const char *bind_ip;
+    uint16_t port;
+    int udp_fd;
+    struct sockaddr_storage local_addr;
+    socklen_t local_addr_len;
+    struct quic_conn conns[MAX_CONNS];
+    uint32_t rng;
+};
+
 static gnutls_certificate_credentials_t cred;
-static int udp_fd = -1;
-static struct sockaddr_storage local_addr;
-static socklen_t local_addr_len;
 
 static uint64_t timestamp_ns(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static uint32_t fast_rand(uint32_t *s)
+{
+    uint32_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *s = x;
+    return x;
 }
 
 static ngtcp2_conn *get_conn_cb(ngtcp2_crypto_conn_ref *ref)
@@ -72,20 +91,21 @@ static ngtcp2_conn *get_conn_cb(ngtcp2_crypto_conn_ref *ref)
 static void rand_cb(uint8_t *dest, size_t destlen, const ngtcp2_rand_ctx *ctx)
 {
     (void)ctx;
+    uint32_t s = (uint32_t)timestamp_ns() ^ 0x9e3779b9U;
     for (size_t i = 0; i < destlen; i++)
-        dest[i] = (uint8_t)rand();
+        dest[i] = (uint8_t)fast_rand(&s);
 }
 
 static int get_new_connection_id_cb(ngtcp2_conn *conn, ngtcp2_cid *cid,
                                     uint8_t *token, size_t cidlen, void *user_data)
 {
     (void)conn;
-    (void)user_data;
+    struct worker_ctx *w = user_data;
     for (size_t i = 0; i < cidlen; i++)
-        cid->data[i] = (uint8_t)rand();
+        cid->data[i] = (uint8_t)fast_rand(&w->rng);
     cid->datalen = cidlen;
     for (size_t i = 0; i < NGTCP2_STATELESS_RESET_TOKENLEN; i++)
-        token[i] = (uint8_t)rand();
+        token[i] = (uint8_t)fast_rand(&w->rng);
     return 0;
 }
 
@@ -124,7 +144,6 @@ static void build_dns_reply(const uint8_t *req, size_t req_len,
     resp[10] = 0x00;
     resp[11] = 0x00;
 
-    /* Answer pointing to QNAME at offset 0x0c (12): A record 10.10.1.3 */
     size_t p = qend;
     uint8_t ans[16] = {
         0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
@@ -189,24 +208,48 @@ static void free_conn(struct quic_conn *c)
     memset(c, 0, sizeof(*c));
 }
 
-static struct quic_conn *find_conn(const uint8_t *dcid, size_t dcid_len)
+static uint32_t cid_hash(const uint8_t *cid, size_t len)
 {
-    for (int i = 0; i < MAX_CONNS; i++) {
-        if (conns[i].in_use && conns[i].scid_len == dcid_len &&
-            memcmp(conns[i].scid, dcid, dcid_len) == 0)
-            return &conns[i];
+    uint32_t h = 2166136261U;
+    for (size_t i = 0; i < len; i++) {
+        h ^= cid[i];
+        h *= 16777619U;
+    }
+    return h;
+}
+
+static struct quic_conn *find_conn(struct worker_ctx *w, const uint8_t *dcid, size_t dcid_len)
+{
+    uint32_t start = cid_hash(dcid, dcid_len) % MAX_CONNS;
+    for (uint32_t step = 0; step < 32; step++) {
+        struct quic_conn *c = &w->conns[(start + step) % MAX_CONNS];
+        if (c->in_use && c->scid_len == dcid_len &&
+            memcmp(c->scid, dcid, dcid_len) == 0)
+            return c;
     }
     return NULL;
 }
 
-static struct quic_conn *create_conn(const ngtcp2_pkt_hd *hd,
-                                     const struct sockaddr *peer,
-                                     socklen_t peer_len)
+static struct quic_conn *create_conn(struct worker_ctx *w, const ngtcp2_pkt_hd *hd,
+                                     const struct sockaddr *peer, socklen_t peer_len,
+                                     uint64_t now)
 {
+    ngtcp2_cid scid;
+    scid.datalen = 16;
+    for (size_t i = 0; i < scid.datalen; i++)
+        scid.data[i] = (uint8_t)fast_rand(&w->rng);
+
+    uint32_t start = cid_hash(scid.data, scid.datalen) % MAX_CONNS;
     struct quic_conn *c = NULL;
-    for (int i = 0; i < MAX_CONNS; i++) {
-        if (!conns[i].in_use) {
-            c = &conns[i];
+    for (uint32_t step = 0; step < 32; step++) {
+        struct quic_conn *cand = &w->conns[(start + step) % MAX_CONNS];
+        if (!cand->in_use) {
+            c = cand;
+            break;
+        }
+        if (now - cand->last_ts > 5 * NGTCP2_SECONDS) {
+            free_conn(cand);
+            c = cand;
             break;
         }
     }
@@ -215,13 +258,9 @@ static struct quic_conn *create_conn(const ngtcp2_pkt_hd *hd,
 
     memset(c, 0, sizeof(*c));
     c->in_use = 1;
+    c->last_ts = now;
     memcpy(&c->peer, peer, peer_len);
     c->peer_len = peer_len;
-
-    ngtcp2_cid scid;
-    scid.datalen = 16;
-    for (size_t i = 0; i < scid.datalen; i++)
-        scid.data[i] = (uint8_t)rand();
     memcpy(c->scid, scid.data, scid.datalen);
     c->scid_len = scid.datalen;
 
@@ -243,7 +282,7 @@ static struct quic_conn *create_conn(const ngtcp2_pkt_hd *hd,
 
     ngtcp2_settings settings;
     ngtcp2_settings_default(&settings);
-    settings.initial_ts = timestamp_ns();
+    settings.initial_ts = now;
 
     ngtcp2_transport_params params;
     ngtcp2_transport_params_default(&params);
@@ -253,7 +292,7 @@ static struct quic_conn *create_conn(const ngtcp2_pkt_hd *hd,
     params.initial_max_stream_data_bidi_local = 262144;
     params.initial_max_stream_data_bidi_remote = 262144;
     params.initial_max_stream_data_uni = 262144;
-    params.max_idle_timeout = 10 * NGTCP2_SECONDS;
+    params.max_idle_timeout = 5 * NGTCP2_SECONDS;
 
     /* Cooperative eShield Retry Token ODCID extraction! */
     if (hd->token.len == sizeof(struct eshield_token)) {
@@ -268,7 +307,7 @@ static struct quic_conn *create_conn(const ngtcp2_pkt_hd *hd,
     }
 
     ngtcp2_path path = {
-        .local = { .addr = (struct sockaddr *)&local_addr, .addrlen = local_addr_len },
+        .local = { .addr = (struct sockaddr *)&w->local_addr, .addrlen = w->local_addr_len },
         .remote = { .addr = (struct sockaddr *)peer, .addrlen = peer_len },
     };
 
@@ -301,13 +340,12 @@ static struct quic_conn *create_conn(const ngtcp2_pkt_hd *hd,
     return c;
 }
 
-static void flush_conn(struct quic_conn *c)
+static void flush_conn(struct worker_ctx *w, struct quic_conn *c, uint64_t ts)
 {
     uint8_t out[MAX_PKT];
     ngtcp2_path_storage ps;
     ngtcp2_path_storage_zero(&ps);
     ngtcp2_pkt_info pi;
-    uint64_t ts = timestamp_ns();
 
     for (;;) {
         ngtcp2_ssize nwrite = 0;
@@ -328,56 +366,45 @@ static void flush_conn(struct quic_conn *c)
 
         if (nwrite <= 0)
             break;
-        sendto(udp_fd, out, (size_t)nwrite, 0,
+        sendto(w->udp_fd, out, (size_t)nwrite, 0,
                (struct sockaddr *)&c->peer, c->peer_len);
     }
 }
 
-int main(int argc, char **argv)
+static void *worker_thread(void *arg)
 {
-    const char *bind_ip = argc >= 2 ? argv[1] : "0.0.0.0";
-    uint16_t port = argc >= 3 ? (uint16_t)atoi(argv[2]) : 853;
-    const char *cert_file = argc >= 4 ? argv[3] : "/tmp/doq_cert.pem";
-    const char *key_file = argc >= 5 ? argv[4] : "/tmp/doq_key.pem";
+    struct worker_ctx *w = arg;
+    w->udp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    int one = 1;
+    setsockopt(w->udp_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(w->udp_fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
 
-    srand((unsigned int)time(NULL));
-    gnutls_global_init();
-    if (gnutls_certificate_allocate_credentials(&cred) != 0 ||
-        gnutls_certificate_set_x509_key_file(cred, cert_file, key_file,
-                                             GNUTLS_X509_FMT_PEM) != 0) {
-        fprintf(stderr, "Failed to load cert/key (%s, %s)\n", cert_file, key_file);
-        return 1;
-    }
-
-    udp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
     struct sockaddr_in sin = {
         .sin_family = AF_INET,
-        .sin_port = htons(port),
+        .sin_port = htons(w->port),
     };
-    inet_pton(AF_INET, bind_ip, &sin.sin_addr);
-    if (bind(udp_fd, (struct sockaddr *)&sin, sizeof(sin)) < 0) {
+    inet_pton(AF_INET, w->bind_ip, &sin.sin_addr);
+    if (bind(w->udp_fd, (struct sockaddr *)&sin, sizeof(sin)) < 0) {
         perror("bind");
-        return 1;
+        return NULL;
     }
-    memcpy(&local_addr, &sin, sizeof(sin));
-    local_addr_len = sizeof(sin);
+    memcpy(&w->local_addr, &sin, sizeof(sin));
+    w->local_addr_len = sizeof(sin);
 
     int ep = epoll_create1(0);
-    struct epoll_event ev = { .events = EPOLLIN, .data.fd = udp_fd };
-    epoll_ctl(ep, EPOLL_CTL_ADD, udp_fd, &ev);
-
-    printf("eShield cooperative DoQ server listening on %s:%u\n", bind_ip, port);
-    fflush(stdout);
+    struct epoll_event ev = { .events = EPOLLIN, .data.fd = w->udp_fd };
+    epoll_ctl(ep, EPOLL_CTL_ADD, w->udp_fd, &ev);
 
     struct epoll_event events[16];
     uint8_t buf[MAX_PKT];
     for (;;) {
         int nfds = epoll_wait(ep, events, 16, 100);
+        uint64_t now = timestamp_ns();
         for (int e = 0; e < nfds; e++) {
             for (;;) {
                 struct sockaddr_storage peer;
                 socklen_t plen = sizeof(peer);
-                ssize_t n = recvfrom(udp_fd, buf, sizeof(buf), 0,
+                ssize_t n = recvfrom(w->udp_fd, buf, sizeof(buf), 0,
                                      (struct sockaddr *)&peer, &plen);
                 if (n <= 0)
                     break;
@@ -386,7 +413,7 @@ int main(int argc, char **argv)
                 if (ngtcp2_pkt_decode_version_cid(&vc, buf, (size_t)n, 16) < 0)
                     continue;
 
-                struct quic_conn *c = find_conn(vc.dcid, vc.dcidlen);
+                struct quic_conn *c = find_conn(w, vc.dcid, vc.dcidlen);
                 if (!c) {
                     if (!(buf[0] & 0x80))
                         continue;
@@ -395,26 +422,61 @@ int main(int argc, char **argv)
                         continue;
                     if (hd.type != NGTCP2_PKT_INITIAL)
                         continue;
-                    c = create_conn(&hd, (struct sockaddr *)&peer, plen);
+                    c = create_conn(w, &hd, (struct sockaddr *)&peer, plen, now);
                     if (!c)
                         continue;
                 }
 
+                c->last_ts = now;
                 ngtcp2_path path = {
-                    .local = { .addr = (struct sockaddr *)&local_addr, .addrlen = local_addr_len },
+                    .local = { .addr = (struct sockaddr *)&w->local_addr, .addrlen = w->local_addr_len },
                     .remote = { .addr = (struct sockaddr *)&peer, .addrlen = plen },
                 };
                 ngtcp2_pkt_info pi = {};
-                int rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, buf, (size_t)n,
-                                               timestamp_ns());
+                int rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, buf, (size_t)n, now);
                 if (rv != 0) {
-                    fprintf(stderr, "read_pkt err: %s\n", ngtcp2_strerror(rv));
                     free_conn(c);
                     continue;
                 }
-                flush_conn(c);
+                flush_conn(w, c, now);
             }
         }
     }
+    return NULL;
+}
+
+int main(int argc, char **argv)
+{
+    const char *bind_ip = argc >= 2 ? argv[1] : "0.0.0.0";
+    uint16_t port = argc >= 3 ? (uint16_t)atoi(argv[2]) : 853;
+    const char *cert_file = argc >= 4 ? argv[3] : "/tmp/doq_cert.pem";
+    const char *key_file = argc >= 5 ? argv[4] : "/tmp/doq_key.pem";
+    int nthreads = argc >= 6 ? atoi(argv[5]) : (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (nthreads < 1) nthreads = 1;
+    if (nthreads > 64) nthreads = 64;
+
+    gnutls_global_init();
+    if (gnutls_certificate_allocate_credentials(&cred) != 0 ||
+        gnutls_certificate_set_x509_key_file(cred, cert_file, key_file,
+                                             GNUTLS_X509_FMT_PEM) != 0) {
+        fprintf(stderr, "Failed to load cert/key (%s, %s)\n", cert_file, key_file);
+        return 1;
+    }
+
+    printf("eShield cooperative DoQ server listening on %s:%u (%d threads, SO_REUSEPORT)\n",
+           bind_ip, port, nthreads);
+    fflush(stdout);
+
+    pthread_t th[64];
+    struct worker_ctx *workers = calloc((size_t)nthreads, sizeof(*workers));
+    for (int i = 0; i < nthreads; i++) {
+        workers[i].id = i;
+        workers[i].bind_ip = bind_ip;
+        workers[i].port = port;
+        workers[i].rng = 0x9e3779b9U ^ (uint32_t)(i + 1) * 0x85ebca6bU;
+        pthread_create(&th[i], NULL, worker_thread, &workers[i]);
+    }
+    for (int i = 0; i < nthreads; i++)
+        pthread_join(th[i], NULL);
     return 0;
 }

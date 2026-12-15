@@ -23,7 +23,7 @@ fi
 deploy_all() {
   echo "=== Deploying eShield + doq_server to $SERVER and flood_quic to $ATTACKER ==="
   ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
-    "sudo killall eshield doq_server 2>/dev/null || true; iface=\$(ip -o -4 addr show | awk '/${SRV_IP}/{print \$2; exit}'); [ -n \"\$iface\" ] && sudo ip link set \$iface xdp off 2>/dev/null || true; rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && make kmod && make -j\$(nproc) && gcc -O2 -Wall -Wextra backend/doq_server.c -o bin/doq_server -lngtcp2 -lngtcp2_crypto_gnutls -lgnutls && openssl req -x509 -newkey rsa:2048 -keyout /tmp/doq_key.pem -out /tmp/doq_cert.pem -days 365 -nodes -subj '/CN=${SRV_IP}' 2>/dev/null && sudo rmmod eshield_crypto 2>/dev/null || true; if [ ! -d /sys/module/eshield_crypto ]; then sudo insmod kmod/eshield_crypto.ko; fi"
+    "sudo killall eshield doq_server 2>/dev/null || true; iface=\$(ip -o -4 addr show | awk '/${SRV_IP}/{print \$2; exit}'); [ -n \"\$iface\" ] && sudo ip link set \$iface xdp off 2>/dev/null || true; rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && make kmod && make -j\$(nproc) && gcc -O2 -Wall -Wextra -pthread backend/doq_server.c -o bin/doq_server -lngtcp2 -lngtcp2_crypto_gnutls -lgnutls && openssl genpkey -algorithm Ed25519 -out /tmp/doq_key.pem 2>/dev/null && openssl req -new -x509 -key /tmp/doq_key.pem -out /tmp/doq_cert.pem -days 365 -subj '/CN=${SRV_IP}' 2>/dev/null && sudo rmmod eshield_crypto 2>/dev/null || true; if [ ! -d /sys/module/eshield_crypto ]; then sudo insmod kmod/eshield_crypto.ko; fi"
   ssh -o ConnectTimeout=20 "jsoares@${ATTACKER}.utah.cloudlab.us" \
     "rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && mkdir -p bin && gcc -O2 -pthread tests/flood_quic.c -o bin/flood_quic"
 }
@@ -98,7 +98,7 @@ for w in \$(seq 1 8); do
   (
     c=0
     while [ \$SECONDS -lt \$END ]; do
-      if kdig @${SRV_IP} -p ${PORT} +quic +time=1 +retry=0 www.example.com 2>/dev/null | grep -q "status: NOERROR"; then
+      if timeout 2 kdig @${SRV_IP} -p ${PORT} +quic +time=1 +retry=0 www.example.com 2>/dev/null | grep -q "status: NOERROR"; then
         c=\$((c+1))
       fi
     done
