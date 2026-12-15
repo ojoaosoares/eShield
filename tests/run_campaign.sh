@@ -13,19 +13,25 @@ ATTACKER="amd217"
 CLIENTS="amd240 amd212"
 SRV_IP="10.10.1.3"
 PORT=853
-REPS=3
-DUR=15
+H3_PORT=4433
+REPS="${REPS:-3}"
+DUR="${DUR:-15}"
+QUICHE_BIN="\$HOME/TurboRetry/server/receiver/quiche/quiche/target/release"
 
 if [ ! -f "$CSV" ]; then
   echo "exp,defense,model,attack,cores,rep,client_qps,atk_pps,cpu_pct,state,ml_evals,ml_avg_ns,retry_tx,token_valid,token_invalid,token_replay,short_dropped" > "$CSV"
 fi
 
 deploy_all() {
-  echo "=== Deploying eShield + doq_server to $SERVER and flood_quic to $ATTACKER ==="
+  echo "=== Deploying eShield + doq_server + afxdp_retry_proxy + quiche to $SERVER, $ATTACKER, $CLIENTS ==="
   ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
-    "sudo killall eshield doq_server 2>/dev/null || true; iface=\$(ip -o -4 addr show | awk '/${SRV_IP}/{print \$2; exit}'); [ -n \"\$iface\" ] && sudo ip link set \$iface xdp off 2>/dev/null || true; rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && make kmod && make -j\$(nproc) && gcc -O2 -Wall -Wextra -pthread backend/doq_server.c -o bin/doq_server -lngtcp2 -lngtcp2_crypto_gnutls -lgnutls && openssl ecparam -name prime256v1 -genkey -noout -out /tmp/doq_key.pem && openssl req -new -x509 -key /tmp/doq_key.pem -out /tmp/doq_cert.pem -days 365 -subj '/CN=${SRV_IP}' 2>/dev/null && sudo rmmod eshield_crypto 2>/dev/null || true; if [ ! -d /sys/module/eshield_crypto ]; then sudo insmod kmod/eshield_crypto.ko; fi"
+    "sudo killall eshield doq_server afxdp_retry_proxy quiche-server 2>/dev/null || true; iface=\$(ip -o -4 addr show | awk '/${SRV_IP}/{print \$2; exit}'); [ -n \"\$iface\" ] && sudo ip link set \$iface xdp off 2>/dev/null || true; rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && make kmod && make -j\$(nproc) && gcc -O2 -Wall -Wextra -pthread backend/doq_server.c -o bin/doq_server -lngtcp2 -lngtcp2_crypto_gnutls -lgnutls && openssl ecparam -name prime256v1 -genkey -noout -out /tmp/doq_key.pem && openssl req -new -x509 -key /tmp/doq_key.pem -out /tmp/doq_cert.pem -days 365 -subj '/CN=${SRV_IP}' 2>/dev/null && sudo rmmod eshield_crypto 2>/dev/null || true; if [ ! -d /sys/module/eshield_crypto ]; then sudo insmod kmod/eshield_crypto.ko; fi; if [ ! -x ~/TurboRetry/server/receiver/quiche/quiche/target/release/quiche-server ]; then bash ~/eShield/scripts/setup_quiche.sh; fi"
   ssh -o ConnectTimeout=20 "jsoares@${ATTACKER}.utah.cloudlab.us" \
     "rm -rf ~/eShield && git clone --depth 1 https://github.com/ojoaosoares/eShield.git ~/eShield && cd ~/eShield && mkdir -p bin && gcc -O2 -pthread tests/flood_quic.c -o bin/flood_quic"
+  for h in $CLIENTS; do
+    ssh -o ConnectTimeout=20 "jsoares@${h}.utah.cloudlab.us" "test -x /tmp/quiche-client" 2>/dev/null || \
+      scp -3 -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us:~/TurboRetry/server/receiver/quiche/quiche/target/release/quiche-client" "jsoares@${h}.utah.cloudlab.us:/tmp/quiche-client"
+  done
 }
 
 setup_knot_doq() {
@@ -54,24 +60,38 @@ EOF
 
 run_point() {
   local exp="$1" def="$2" model="$3" atk="$4" cores="$5" rep="$6"
+  local target_port="$PORT" is_h3=0
+  if [[ "$def" == *quiche* ]]; then
+    target_port="$H3_PORT"
+    is_h3=1
+  fi
+
   local iface
   iface=$(ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
     "ip -o -4 addr show | awk '/${SRV_IP}/{print \$2; exit}'")
 
   ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
-    "sudo ethtool -L $iface combined $cores 2>/dev/null || true; sudo killall eshield 2>/dev/null || true"
+    "sudo ethtool -L $iface combined $cores 2>/dev/null || true; sudo killall eshield afxdp_retry_proxy quiche-server 2>/dev/null || true; sudo ip link set $iface xdp off 2>/dev/null || true"
 
-  if [[ "$def" == eshield_* ]] || [ "$def" = "doq_native" ]; then
+  if [ "$is_h3" -eq 1 ]; then
+    local qflags=""
+    [ "$def" = "quiche_no_retry" ] && qflags="--no-retry"
     ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
-      "sudo systemctl stop knot 2>/dev/null || true; sudo killall doq_server 2>/dev/null || true; cd ~/eShield && sudo setsid -f ./bin/doq_server ${SRV_IP} ${PORT} /tmp/doq_cert.pem /tmp/doq_key.pem </dev/null >/tmp/doq.log 2>&1; sleep 0.5"
+      "sudo systemctl stop knot 2>/dev/null || true; sudo killall doq_server 2>/dev/null || true; sudo setsid -f ${QUICHE_BIN}/quiche-server --listen ${SRV_IP}:${target_port} --root /tmp/h3_root --cert /tmp/h3_cert.pem --key /tmp/h3_key.pem $qflags </dev/null >/tmp/quiche.log 2>&1; sleep 0.5"
+  elif [[ "$def" == eshield_* ]] || [ "$def" = "doq_native" ]; then
+    ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
+      "sudo systemctl stop knot 2>/dev/null || true; sudo killall doq_server 2>/dev/null || true; cd ~/eShield && sudo setsid -f ./bin/doq_server ${SRV_IP} ${target_port} /tmp/doq_cert.pem /tmp/doq_key.pem </dev/null >/tmp/doq.log 2>&1; sleep 0.5"
   fi
 
-  if [[ "$def" == eshield_* ]]; then
-    local flags="--port $PORT"
+  if [[ "$def" == afxdp_* ]]; then
+    ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
+      "cd ~/eShield && sudo setsid -f ./bin/afxdp_retry_proxy $iface --port $target_port --queues $cores </dev/null >/tmp/afxdp.log 2>&1; sleep 1"
+  elif [[ "$def" == eshield_* ]]; then
+    local flags="--port $target_port"
     if [ "$atk" = "short" ]; then
       flags="$flags --enforce-cid"
     fi
-    if [ "$def" = "eshield_on_demand" ]; then
+    if [[ "$def" == *_ondemand ]] || [ "$def" = "eshield_on_demand" ]; then
       flags="$flags --on-demand --model $model --rate-pps 5000"
     fi
     ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
@@ -85,7 +105,7 @@ run_point() {
   atk_tmp=$(mktemp)
   if [ "$atk" != "none" ]; then
     ssh -o ConnectTimeout=20 "jsoares@${ATTACKER}.utah.cloudlab.us" \
-      "cd ~/eShield && ./bin/flood_quic $SRV_IP $PORT $atk $DUR 8" > "$atk_tmp" &
+      "cd ~/eShield && ./bin/flood_quic $SRV_IP $target_port $atk $DUR 8" > "$atk_tmp" &
   fi
 
   local cli_tmp
@@ -98,8 +118,14 @@ for w in \$(seq 1 8); do
   (
     c=0
     while [ \$SECONDS -lt \$END ]; do
-      if timeout 2 kdig @${SRV_IP} -p ${PORT} +quic +time=1 +retry=0 www.example.com 2>/dev/null | grep -q "status: NOERROR"; then
-        c=\$((c+1))
+      if [ "$is_h3" -eq 1 ]; then
+        if timeout 2 /tmp/quiche-client --no-verify "https://${SRV_IP}:${target_port}/index.html" 2>/dev/null | grep -q "ok"; then
+          c=\$((c+1))
+        fi
+      else
+        if timeout 2 kdig @${SRV_IP} -p ${target_port} +quic +time=1 +retry=0 www.example.com 2>/dev/null | grep -q "status: NOERROR"; then
+          c=\$((c+1))
+        fi
       fi
     done
     echo \$c >> "\$tmp"
@@ -124,6 +150,9 @@ EOF
   if [[ "$def" == eshield_* ]]; then
     es_stats=$(ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
       "sudo killall -INT eshield 2>/dev/null || true; sleep 0.5; grep '\[eShield stats\]' /tmp/es.log | tail -n 1 | awk '{for(i=1;i<=NF;i++){split(\$i,a,\"=\"); m[a[1]]=a[2]}} END{printf \"%s,%s,%s,%s,%s,%s,%s,%s\", m[\"state\"],m[\"ml_evals\"],m[\"ml_avg_ns\"],m[\"retry_tx\"],m[\"token_valid\"],m[\"token_invalid\"],m[\"token_replay\"],m[\"short_dropped\"]}'")
+  elif [[ "$def" == afxdp_* ]]; then
+    es_stats=$(ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
+      "sudo killall -INT afxdp_retry_proxy 2>/dev/null || true; sleep 0.5; grep '\[AF_XDP stats\]' /tmp/afxdp.log | tail -n 1 | awk '{for(i=1;i<=NF;i++){split(\$i,a,\"=\"); m[a[1]]=a[2]}} END{printf \"AFXDP,0,0,%s,%s,%s,0,0\", m[\"retry_tx\"],m[\"token_valid\"],m[\"token_invalid\"]}'")
   else
     es_stats="N/A,0,0,0,0,0,0,0"
   fi
@@ -162,6 +191,17 @@ done
 for C in 1 2 4 8 16; do
   for R in $(seq 1 $REPS); do
     run_point "E5_scaling" "eshield_always_on" "none" "initial" "$C" "$R"
+  done
+done
+
+# E6: HTTP/3 quiche baselines (quiche --no-retry, quiche userspace Retry, AF_XDP Retry, eShield+quiche)
+for R in $(seq 1 $REPS); do
+  for A in none initial bad-token short; do
+    run_point "E6_h3" "quiche_no_retry" "none" "$A" "16" "$R"
+    run_point "E6_h3" "quiche_userspace_retry" "none" "$A" "16" "$R"
+    run_point "E6_h3" "afxdp_quiche_retry" "none" "$A" "16" "$R"
+    run_point "E6_h3" "eshield_quiche_always" "none" "$A" "16" "$R"
+    run_point "E6_h3" "eshield_quiche_ondemand" "dt" "$A" "16" "$R"
   done
 done
 

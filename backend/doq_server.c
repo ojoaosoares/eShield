@@ -375,28 +375,6 @@ static void flush_conn(struct worker_ctx *w, struct quic_conn *c, uint64_t ts)
 static void *worker_thread(void *arg)
 {
     struct worker_ctx *w = arg;
-    if (gnutls_certificate_allocate_credentials(&w->cred) != 0 ||
-        gnutls_certificate_set_x509_key_file(w->cred, w->cert_file, w->key_file,
-                                             GNUTLS_X509_FMT_PEM) != 0) {
-        fprintf(stderr, "Worker %d failed to load cert/key\n", w->id);
-        return NULL;
-    }
-    w->udp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
-    int one = 1;
-    setsockopt(w->udp_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    setsockopt(w->udp_fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
-
-    struct sockaddr_in sin = {
-        .sin_family = AF_INET,
-        .sin_port = htons(w->port),
-    };
-    inet_pton(AF_INET, w->bind_ip, &sin.sin_addr);
-    if (bind(w->udp_fd, (struct sockaddr *)&sin, sizeof(sin)) < 0) {
-        perror("bind");
-        return NULL;
-    }
-    memcpy(&w->local_addr, &sin, sizeof(sin));
-    w->local_addr_len = sizeof(sin);
 
     int ep = epoll_create1(0);
     struct epoll_event ev = { .events = EPOLLIN, .data.fd = w->udp_fd };
@@ -470,6 +448,12 @@ int main(int argc, char **argv)
 
     pthread_t th[64];
     struct worker_ctx *workers = calloc((size_t)nthreads, sizeof(*workers));
+    struct sockaddr_in sin = {
+        .sin_family = AF_INET,
+        .sin_port = htons(port),
+    };
+    inet_pton(AF_INET, bind_ip, &sin.sin_addr);
+
     for (int i = 0; i < nthreads; i++) {
         workers[i].id = i;
         workers[i].bind_ip = bind_ip;
@@ -477,8 +461,31 @@ int main(int argc, char **argv)
         workers[i].cert_file = cert_file;
         workers[i].key_file = key_file;
         workers[i].rng = 0x9e3779b9U ^ (uint32_t)(i + 1) * 0x85ebca6bU;
-        pthread_create(&th[i], NULL, worker_thread, &workers[i]);
+
+        if (gnutls_certificate_allocate_credentials(&workers[i].cred) != 0 ||
+            gnutls_certificate_set_x509_key_file(workers[i].cred, cert_file, key_file,
+                                                 GNUTLS_X509_FMT_PEM) != 0) {
+            fprintf(stderr, "Worker %d failed to load cert/key\n", i);
+            return 1;
+        }
+        workers[i].udp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+        if (workers[i].udp_fd < 0) {
+            perror("socket");
+            return 1;
+        }
+        int one = 1;
+        setsockopt(workers[i].udp_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        setsockopt(workers[i].udp_fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+        if (bind(workers[i].udp_fd, (struct sockaddr *)&sin, sizeof(sin)) < 0) {
+            perror("bind");
+            return 1;
+        }
+        memcpy(&workers[i].local_addr, &sin, sizeof(sin));
+        workers[i].local_addr_len = sizeof(sin);
     }
+
+    for (int i = 0; i < nthreads; i++)
+        pthread_create(&th[i], NULL, worker_thread, &workers[i]);
     for (int i = 0; i < nthreads; i++)
         pthread_join(th[i], NULL);
     return 0;

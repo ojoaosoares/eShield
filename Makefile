@@ -8,7 +8,7 @@ BPF_CFLAGS := -g -O2 -target bpf -mcpu=v3 -D__TARGET_ARCH_$(ARCH) \
 USER_CFLAGS := -O2 -Wall -Wextra -I./include
 USER_LDFLAGS := -lbpf -lelf -lz -lpthread
 
-all: dirs include/eshield_xdp.skel.h bin/eshield
+all: dirs include/eshield_xdp.skel.h include/afxdp_redirect_xdp.skel.h bin/eshield bin/afxdp_retry_proxy
 
 dirs:
 	@mkdir -p obj bin include
@@ -21,6 +21,15 @@ include/eshield_xdp.skel.h: obj/eshield_xdp.o
 
 bin/eshield: src/eshield_user.c include/eshield_xdp.skel.h include/eshield.h
 	$(CLANG) $(USER_CFLAGS) $< -o $@ $(USER_LDFLAGS)
+
+obj/afxdp_redirect_xdp.o: src/afxdp_redirect_xdp.c
+	$(CLANG) $(BPF_CFLAGS) -c $< -o $@
+
+include/afxdp_redirect_xdp.skel.h: obj/afxdp_redirect_xdp.o
+	$(BPFTOOL) gen skeleton $< name afxdp_redirect_xdp > $@
+
+bin/afxdp_retry_proxy: backend/afxdp_retry_proxy.c include/afxdp_redirect_xdp.skel.h include/eshield.h
+	$(CLANG) $(USER_CFLAGS) $< -o $@ $(USER_LDFLAGS) -lxdp -lcrypto
 
 kmod:
 	$(MAKE) -C kmod
