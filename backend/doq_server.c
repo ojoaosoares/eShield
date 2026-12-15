@@ -236,9 +236,13 @@ static struct quic_conn *create_conn(struct worker_ctx *w, const ngtcp2_pkt_hd *
                                      uint64_t now)
 {
     ngtcp2_cid scid;
-    scid.datalen = 16;
-    for (size_t i = 0; i < scid.datalen; i++)
-        scid.data[i] = (uint8_t)fast_rand(&w->rng);
+    if (hd->token.len == sizeof(struct eshield_token) && hd->dcidlen == ESHIELD_CID_LEN) {
+        scid = hd->dcid;
+    } else {
+        scid.datalen = 16;
+        for (size_t i = 0; i < scid.datalen; i++)
+            scid.data[i] = (uint8_t)fast_rand(&w->rng);
+    }
 
     uint32_t start = cid_hash(scid.data, scid.datalen) % MAX_CONNS;
     struct quic_conn *c = NULL;
