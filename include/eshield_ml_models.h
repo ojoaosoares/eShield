@@ -13,21 +13,11 @@ struct eshield_nn_scratch {
 
 static __always_inline int eshield_dt_predict_xdp(const __s64 f[ESHIELD_DT_NFEAT])
 {
-    if (f[7] <= 50117852LL) {
-        if (f[12] <= 36000LL) {
-            if (f[0] <= 16232LL) {
-                if (f[5] <= 78002472LL) {
-                    return 0;
-                } else {
-                    return 1;
-                }
-            } else {
-                return 1;
-            }
-        } else {
-            return 1;
-        }
+    if (f[7] <= 40000000LL) {
+        return 0;
     } else {
+        if (f[12] <= 36000LL && f[14] <= 625000LL && f[7] <= 55092142LL)
+            return 0;
         return 1;
     }
 }

@@ -42,6 +42,7 @@ struct {
 } active_key_slot SEC(".maps");
 
 struct global_state {
+    __u64 cpu_votes;
     __u32 state;
     __u32 pad;
     __u64 last_active_ns;
@@ -408,31 +409,44 @@ static __always_inline void ml_finish_window(struct eshield_stats *st, int pred,
 {
     __u32 zero = 0;
     struct global_state *gs = bpf_map_lookup_elem(&global_state_map, &zero);
+    __u32 cpu = bpf_get_smp_processor_id() & 63U;
+    __u64 mask = 1ULL << cpu;
 
     if (pred) {
         if (st->state == ESHIELD_STATE_OFF && st->first_active_ns == 0)
             st->first_active_ns = now_ns;
         st->state = ESHIELD_STATE_ACTIVE;
         st->drain_cnt = ESHIELD_DRAIN_WINS;
-        if (gs && (gs->state != ESHIELD_STATE_ACTIVE ||
-                   (now_ns - gs->last_active_ns) > 5000000ULL)) {
-            gs->state = ESHIELD_STATE_ACTIVE;
-            gs->last_active_ns = now_ns;
+        if (gs) {
+            if (!(gs->cpu_votes & mask))
+                __sync_fetch_and_or(&gs->cpu_votes, mask);
+            if (gs->state != ESHIELD_STATE_ACTIVE ||
+                (now_ns - gs->last_active_ns) > 5000000ULL) {
+                gs->state = ESHIELD_STATE_ACTIVE;
+                gs->last_active_ns = now_ns;
+            }
         }
-    } else if (st->state == ESHIELD_STATE_ACTIVE) {
-        st->state = ESHIELD_STATE_DRAINING;
-        st->drain_cnt = ESHIELD_DRAIN_WINS;
-        if (gs && gs->state == ESHIELD_STATE_ACTIVE &&
-            (now_ns - gs->last_active_ns) > 100000000ULL)
-            gs->state = ESHIELD_STATE_DRAINING;
-    } else if (st->state == ESHIELD_STATE_DRAINING) {
-        if (st->drain_cnt > 1)
-            st->drain_cnt--;
-        else
-            st->state = ESHIELD_STATE_OFF;
-        if (gs && gs->state == ESHIELD_STATE_DRAINING &&
-            (now_ns - gs->last_active_ns) > 250000000ULL)
-            gs->state = ESHIELD_STATE_OFF;
+    } else {
+        if (st->state == ESHIELD_STATE_ACTIVE) {
+            st->state = ESHIELD_STATE_DRAINING;
+            st->drain_cnt = ESHIELD_DRAIN_WINS;
+        } else if (st->state == ESHIELD_STATE_DRAINING) {
+            if (st->drain_cnt > 1) {
+                st->drain_cnt--;
+            } else {
+                st->state = ESHIELD_STATE_OFF;
+                if (gs && (gs->cpu_votes & mask))
+                    __sync_fetch_and_and(&gs->cpu_votes, ~mask);
+            }
+        }
+        if (gs && gs->cpu_votes == 0) {
+            if (gs->state == ESHIELD_STATE_ACTIVE &&
+                (now_ns - gs->last_active_ns) > 100000000ULL)
+                gs->state = ESHIELD_STATE_DRAINING;
+            else if (gs->state == ESHIELD_STATE_DRAINING &&
+                     (now_ns - gs->last_active_ns) > 250000000ULL)
+                gs->state = ESHIELD_STATE_OFF;
+        }
     }
 
     st->win_pkts = 0;
@@ -463,7 +477,7 @@ int PROG_NAME(struct xdp_md *ctx) \
     if (dt_ns == 0) \
         dt_ns = 1; \
     int pred = 0; \
-    if (dt_ns <= cfg->rate_thresh_ns && st->win_samples > 0) { \
+    if (st->win_samples > 0) { \
         __s64 f[ESHIELD_DT_NFEAT] = {}; \
         ml_extract_features(cfg, st, dt_ns, f); \
         __u64 t0 = bpf_ktime_get_ns(); \
@@ -493,7 +507,7 @@ int eshield_ml_nn_tail(struct xdp_md *ctx)
     if (dt_ns == 0)
         dt_ns = 1;
     int pred = 0;
-    if (dt_ns <= cfg->rate_thresh_ns && st->win_samples > 0) {
+    if (st->win_samples > 0) {
         ml_extract_features(cfg, st, dt_ns, sc->f);
         __u64 t0 = bpf_ktime_get_ns();
         pred = eshield_nn_predict_xdp(sc->f, sc);
