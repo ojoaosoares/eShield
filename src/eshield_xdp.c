@@ -45,6 +45,7 @@ struct global_state {
     __u32 state;
     __u32 pad;
     __u64 last_active_ns;
+    __u64 active_since_ns;
 };
 
 struct {
@@ -185,12 +186,19 @@ static __always_inline __u32 get_eff_state(const struct eshield_stats *st)
 static __always_inline int handle_short_header(const struct eshield_config *cfg,
                                                const struct eshield_keys *keys,
                                                struct eshield_stats *st,
+                                               __u64 now_ns,
                                                __u8 *quic, void *data_end)
 {
     if (!cfg->enforce_cid)
         return XDP_PASS;
-    if (cfg->on_demand && get_eff_state(st) == ESHIELD_STATE_OFF)
-        return XDP_PASS;
+    if (cfg->on_demand) {
+        if (get_eff_state(st) == ESHIELD_STATE_OFF)
+            return XDP_PASS;
+        __u32 zero = 0;
+        struct global_state *gs = bpf_map_lookup_elem(&global_state_map, &zero);
+        if (gs && gs->active_since_ns && (now_ns - gs->active_since_ns) < 200000000ULL)
+            return XDP_PASS;
+    }
 
     if ((void *)(quic + 1 + ESHIELD_CID_LEN) > data_end) {
         st->short_dropped++;
@@ -416,6 +424,8 @@ static __always_inline void ml_finish_window(struct eshield_stats *st, int pred,
         st->drain_cnt = ESHIELD_DRAIN_WINS;
         if (gs && (gs->state != ESHIELD_STATE_ACTIVE ||
                    (now_ns - gs->last_active_ns) > 5000000ULL)) {
+            if (gs->state == ESHIELD_STATE_OFF)
+                gs->active_since_ns = now_ns;
             gs->state = ESHIELD_STATE_ACTIVE;
             gs->last_active_ns = now_ns;
         }
@@ -423,7 +433,7 @@ static __always_inline void ml_finish_window(struct eshield_stats *st, int pred,
         st->state = ESHIELD_STATE_DRAINING;
         st->drain_cnt = ESHIELD_DRAIN_WINS;
         if (gs && gs->state == ESHIELD_STATE_ACTIVE &&
-            (now_ns - gs->last_active_ns) > 100000000ULL)
+            (now_ns - gs->last_active_ns) > 250000000ULL)
             gs->state = ESHIELD_STATE_DRAINING;
     } else if (st->state == ESHIELD_STATE_DRAINING) {
         if (st->drain_cnt > 1)
@@ -431,8 +441,10 @@ static __always_inline void ml_finish_window(struct eshield_stats *st, int pred,
         else
             st->state = ESHIELD_STATE_OFF;
         if (gs && gs->state == ESHIELD_STATE_DRAINING &&
-            (now_ns - gs->last_active_ns) > 250000000ULL)
+            (now_ns - gs->last_active_ns) > 500000000ULL) {
             gs->state = ESHIELD_STATE_OFF;
+            gs->active_since_ns = 0;
+        }
     }
 
     st->win_pkts = 0;
@@ -463,7 +475,7 @@ int PROG_NAME(struct xdp_md *ctx) \
     if (dt_ns == 0) \
         dt_ns = 1; \
     int pred = 0; \
-    if (dt_ns <= cfg->rate_thresh_ns && st->win_samples > 0) { \
+    if (st->win_samples > 0) { \
         __s64 f[ESHIELD_DT_NFEAT] = {}; \
         ml_extract_features(cfg, st, dt_ns, f); \
         __u64 t0 = bpf_ktime_get_ns(); \
@@ -493,7 +505,7 @@ int eshield_ml_nn_tail(struct xdp_md *ctx)
     if (dt_ns == 0)
         dt_ns = 1;
     int pred = 0;
-    if (dt_ns <= cfg->rate_thresh_ns && st->win_samples > 0) {
+    if (st->win_samples > 0) {
         ml_extract_features(cfg, st, dt_ns, sc->f);
         __u64 t0 = bpf_ktime_get_ns();
         pred = eshield_nn_predict_xdp(sc->f, sc);
@@ -581,7 +593,7 @@ int eshield_quic_xdp(struct xdp_md *ctx)
 
     __u8 b0 = quic[0];
     if (!(b0 & 0x80U)) {
-        int rc = handle_short_header(cfg, keys, st, quic, data_end);
+        int rc = handle_short_header(cfg, keys, st, now_ns, quic, data_end);
         reactive_ml_step(ctx, cfg, st, now_ns, udp_len, (1U << 16));
         return rc;
     }
