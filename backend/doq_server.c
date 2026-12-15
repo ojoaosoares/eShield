@@ -104,6 +104,7 @@ static void build_dns_reply(const uint8_t *req, size_t req_len,
         return;
     }
 
+    uint8_t resp[512];
     size_t qend = 12;
     while (qend < dlen && dns[qend] != 0)
         qend += 1 + dns[qend];
@@ -113,7 +114,6 @@ static void build_dns_reply(const uint8_t *req, size_t req_len,
         return;
     }
 
-    uint8_t resp[512];
     memcpy(resp, dns, qend);
     resp[2] = 0x81; /* QR=1, RD=1 */
     resp[3] = 0x80; /* RA=1, RCODE=0 (NOERROR) */
