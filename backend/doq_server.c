@@ -287,11 +287,14 @@ static struct quic_conn *create_conn(const ngtcp2_pkt_hd *hd,
         return NULL;
     }
 
+    gnutls_priority_set_direct(
+        c->session,
+        "NORMAL:-VERS-ALL:+VERS-TLS1.3:-CIPHER-ALL:+AES-128-GCM:+AES-256-GCM:"
+        "+CHACHA20-POLY1305:+AEAD",
+        NULL);
     gnutls_datum_t alpn = { (unsigned char *)"doq", 3 };
     gnutls_alpn_set_protocols(c->session, &alpn, 1, GNUTLS_ALPN_MANDATORY);
     gnutls_credentials_set(c->session, GNUTLS_CRD_CERTIFICATE, cred);
-    gnutls_handshake_set_hook_function(c->session, GNUTLS_HANDSHAKE_ANY,
-                                       GNUTLS_HOOK_PRE, alpn_select_cb);
 
     c->conn_ref.get_conn = get_conn_cb;
     c->conn_ref.user_data = c;
@@ -405,8 +408,10 @@ int main(int argc, char **argv)
                     .remote = { .addr = (struct sockaddr *)&peer, .addrlen = plen },
                 };
                 ngtcp2_pkt_info pi = {};
-                if (ngtcp2_conn_read_pkt(c->conn, &path, &pi, buf, (size_t)n,
-                                         timestamp_ns()) != 0) {
+                int rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, buf, (size_t)n,
+                                               timestamp_ns());
+                if (rv != 0) {
+                    fprintf(stderr, "read_pkt err: %s\n", ngtcp2_strerror(rv));
                     free_conn(c);
                     continue;
                 }
