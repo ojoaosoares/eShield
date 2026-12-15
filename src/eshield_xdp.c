@@ -15,7 +15,7 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
 #include "eshield.h"
-#include "eshield_dt.h"
+#include "eshield_ml_models.h"
 
 extern int bpf_xdp_quic_retry_tag(const void *aad, __u32 aad__sz,
                                   void *tag_out, __u32 tag_out__sz) __ksym __weak;
@@ -54,6 +54,13 @@ struct {
     __type(key, __u32);
     __type(value, __u32);
 } tail_progs SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct eshield_nn_scratch);
+} nn_scratch_map SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -310,55 +317,40 @@ static __always_inline int emit_retry(struct xdp_md *ctx,
     return XDP_TX;
 }
 
-/* Slow-path tail call (slot 0): runs integer DecisionTree on sampled window. */
-SEC("xdp")
-int eshield_ml_tail(struct xdp_md *ctx)
+static __always_inline void ml_extract_features(const struct eshield_config *cfg,
+                                                const struct eshield_stats *st,
+                                                __u64 dt_ns,
+                                                __s64 f[ESHIELD_DT_NFEAT])
 {
-    (void)ctx;
-    __u32 zero = 0;
-    struct eshield_config *cfg = bpf_map_lookup_elem(&config_map, &zero);
-    struct eshield_stats *st = bpf_map_lookup_elem(&stats_map, &zero);
-    if (!cfg || !st)
-        return XDP_PASS;
+    __u64 samp = st->win_samples;
+    __u64 pps = ((__u64)st->win_pkts * 1000000000ULL) / dt_ns;
+    __u64 bps = ((st->win_bytes << 3) * 1000000000ULL) / dt_ns;
 
-    __u64 now_ns = bpf_ktime_get_ns();
-    __u64 dt_ns = now_ns - st->win_start_ns;
-    if (dt_ns == 0)
-        dt_ns = 1;
+    f[0]  = st->win_cid_cnt ? ((__s64)st->win_dcid_sum * 1000LL) / st->win_cid_cnt : 8000LL;
+    f[1]  = st->win_cid_cnt ? ((__s64)st->win_scid_sum * 1000LL) / st->win_cid_cnt : 0LL;
+    f[2]  = (__s64)st->win_pkts * 1000LL;
+    f[3]  = f[2];
+    f[4]  = 0;
+    f[5]  = (__s64)st->win_bytes * 1000LL;
+    f[6]  = (__s64)bps * 1000LL;
+    f[7]  = (__s64)pps * 1000LL;
+    f[8]  = (__s64)(st->win_initial << 3) * 1000LL;
+    f[9]  = 0;
+    f[10] = 0;
+    f[11] = (__s64)(st->win_short << 3) * 1000LL;
+    f[12] = f[8];
+    f[13] = ((__s64)st->win_initial * 1000000LL) / samp;
+    f[14] = ((__s64)st->win_short * 1000000LL) / samp;
+    f[15] = f[13];
+    f[16] = ((__s64)st->win_bytes * 1000LL) / samp;
+    f[17] = (__s64)st->win_max_seg * 1000LL;
+    f[18] = (__s64)st->win_min_seg * 1000LL;
+    f[19] = ((__s64)st->win_hdr_bytes * 1000LL) / samp;
+    f[20] = (cfg->udp_port == 443) ? 1000LL : 0LL;
+}
 
-    int pred = 0;
-    if (dt_ns <= cfg->rate_thresh_ns && st->win_samples > 0) {
-        __u64 samp = st->win_samples;
-        __u64 pps = ((__u64)st->win_pkts * 1000000000ULL) / dt_ns;
-        __u64 bps = ((st->win_bytes << 3) * 1000000000ULL) / dt_ns;
-        __s64 f[ESHIELD_DT_NFEAT] = {};
-
-        f[0]  = st->win_cid_cnt ? ((__s64)st->win_dcid_sum * 1000LL) / st->win_cid_cnt : 8000LL;
-        f[1]  = st->win_cid_cnt ? ((__s64)st->win_scid_sum * 1000LL) / st->win_cid_cnt : 0LL;
-        f[2]  = (__s64)st->win_pkts * 1000LL;
-        f[3]  = f[2];
-        f[4]  = 0;
-        f[5]  = (__s64)st->win_bytes * 1000LL;
-        f[6]  = (__s64)bps * 1000LL;
-        f[7]  = (__s64)pps * 1000LL;
-        f[8]  = (__s64)(st->win_initial << 3) * 1000LL;
-        f[9]  = 0;
-        f[10] = 0;
-        f[11] = (__s64)(st->win_short << 3) * 1000LL;
-        f[12] = f[8];
-        f[13] = ((__s64)st->win_initial * 1000000LL) / samp;
-        f[14] = ((__s64)st->win_short * 1000000LL) / samp;
-        f[15] = f[13];
-        f[16] = ((__s64)st->win_bytes * 1000LL) / samp;
-        f[17] = (__s64)st->win_max_seg * 1000LL;
-        f[18] = (__s64)st->win_min_seg * 1000LL;
-        f[19] = ((__s64)st->win_hdr_bytes * 1000LL) / samp;
-        f[20] = (cfg->udp_port == 443) ? 1000LL : 0LL;
-
-        st->ml_evals++;
-        pred = eshield_dt_predict_xdp(f);
-    }
-
+static __always_inline void ml_finish_window(struct eshield_stats *st, int pred)
+{
     if (pred) {
         st->state = ESHIELD_STATE_ACTIVE;
         st->drain_cnt = ESHIELD_DRAIN_WINS;
@@ -383,6 +375,57 @@ int eshield_ml_tail(struct xdp_md *ctx)
     st->win_dcid_sum = 0;
     st->win_scid_sum = 0;
     st->win_cid_cnt = 0;
+}
+
+#define DEFINE_ML_TAIL(PROG_NAME, PREDICT_FN) \
+SEC("xdp") \
+int PROG_NAME(struct xdp_md *ctx) \
+{ \
+    (void)ctx; \
+    __u32 zero = 0; \
+    struct eshield_config *cfg = bpf_map_lookup_elem(&config_map, &zero); \
+    struct eshield_stats *st = bpf_map_lookup_elem(&stats_map, &zero); \
+    if (!cfg || !st) \
+        return XDP_PASS; \
+    __u64 now_ns = bpf_ktime_get_ns(); \
+    __u64 dt_ns = now_ns - st->win_start_ns; \
+    if (dt_ns == 0) \
+        dt_ns = 1; \
+    int pred = 0; \
+    if (dt_ns <= cfg->rate_thresh_ns && st->win_samples > 0) { \
+        __s64 f[ESHIELD_DT_NFEAT] = {}; \
+        ml_extract_features(cfg, st, dt_ns, f); \
+        st->ml_evals++; \
+        pred = PREDICT_FN(f); \
+    } \
+    ml_finish_window(st, pred); \
+    return XDP_PASS; \
+}
+
+DEFINE_ML_TAIL(eshield_ml_dt_tail, eshield_dt_predict_xdp)
+DEFINE_ML_TAIL(eshield_ml_rf_tail, eshield_rf_predict_xdp)
+
+SEC("xdp")
+int eshield_ml_nn_tail(struct xdp_md *ctx)
+{
+    (void)ctx;
+    __u32 zero = 0;
+    struct eshield_config *cfg = bpf_map_lookup_elem(&config_map, &zero);
+    struct eshield_stats *st = bpf_map_lookup_elem(&stats_map, &zero);
+    struct eshield_nn_scratch *sc = bpf_map_lookup_elem(&nn_scratch_map, &zero);
+    if (!cfg || !st || !sc)
+        return XDP_PASS;
+    __u64 now_ns = bpf_ktime_get_ns();
+    __u64 dt_ns = now_ns - st->win_start_ns;
+    if (dt_ns == 0)
+        dt_ns = 1;
+    int pred = 0;
+    if (dt_ns <= cfg->rate_thresh_ns && st->win_samples > 0) {
+        ml_extract_features(cfg, st, dt_ns, sc->f);
+        st->ml_evals++;
+        pred = eshield_nn_predict_xdp(sc->f, sc);
+    }
+    ml_finish_window(st, pred);
     return XDP_PASS;
 }
 
@@ -463,8 +506,9 @@ int eshield_quic_xdp(struct xdp_md *ctx)
 
     __u8 b0 = quic[0];
     if (!(b0 & 0x80U)) {
+        int rc = handle_short_header(cfg, keys, st, quic, data_end);
         reactive_ml_step(ctx, cfg, st, now_ns, udp_len, (1U << 16));
-        return handle_short_header(cfg, keys, st, quic, data_end);
+        return rc;
     }
 
     /* Long Header: need >= 6 bytes (flags + 4B version + 1B dcid_len) */
@@ -529,6 +573,21 @@ int eshield_quic_xdp(struct xdp_md *ctx)
         return XDP_DROP;
     }
 
+    __be32 client_ip = ip->saddr;
+
+    struct eshield_token tok = {};
+    int has_tok = 0;
+    if (token_len == ESHIELD_TOKEN_LEN) {
+        if ((void *)(p + ESHIELD_TOKEN_LEN) > data_end) {
+            st->token_invalid++;
+            return XDP_DROP;
+        }
+        __builtin_memcpy(&tok, p, sizeof(tok));
+        has_tok = 1;
+    }
+
+    /* Call ML step AFTER all packet reads so bpf_tail_call pointer invalidation
+     * cannot invalidate any packet pointer used below. */
     reactive_ml_step(ctx, cfg, st, now_ns, udp_len,
                      (1U << 24) | ((__u32)dcid_len << 8) | (__u32)scid_len);
 
@@ -542,18 +601,15 @@ int eshield_quic_xdp(struct xdp_md *ctx)
         if (cfg->on_demand && st->state == ESHIELD_STATE_DRAINING)
             return XDP_PASS;
         return emit_retry(ctx, cfg, keys, st, cur_epoch,
-                          odcid, dcid_len, client_scid, scid_len, ip->saddr);
+                          odcid, dcid_len, client_scid, scid_len, client_ip);
     }
 
-    if (token_len != ESHIELD_TOKEN_LEN || (void *)(p + ESHIELD_TOKEN_LEN) > data_end) {
+    if (!has_tok) {
         st->token_invalid++;
         return XDP_DROP;
     }
 
-    struct eshield_token tok;
-    __builtin_memcpy(&tok, p, sizeof(tok));
-
-    if (tok.client_ip != ip->saddr || tok.odcid_len > ESHIELD_MAX_CID_LEN) {
+    if (tok.client_ip != client_ip || tok.odcid_len > ESHIELD_MAX_CID_LEN) {
         st->token_invalid++;
         return XDP_DROP;
     }

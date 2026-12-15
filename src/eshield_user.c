@@ -115,7 +115,7 @@ static void usage(const char *prog)
 {
     fprintf(stderr,
             "Usage: %s <iface> [--port N] [--server-id N] [--enforce-cid] "
-            "[--no-bloom] [--on-demand] [--rate-pps N] [--skb]\n",
+            "[--no-bloom] [--on-demand] [--model dt|rf|nn] [--rate-pps N] [--skb]\n",
             prog);
 }
 
@@ -128,6 +128,7 @@ int main(int argc, char **argv)
 
     const char *ifname = argv[1];
     __u64 rate_pps = 5000;
+    const char *ml_model = "dt";
     struct eshield_config cfg = {
         .udp_port = 853,
         .server_id = 1,
@@ -148,6 +149,8 @@ int main(int argc, char **argv)
             cfg.enable_bloom = 0;
         } else if (strcmp(argv[i], "--on-demand") == 0) {
             cfg.on_demand = 1;
+        } else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
+            ml_model = argv[++i];
         } else if (strcmp(argv[i], "--rate-pps") == 0 && i + 1 < argc) {
             rate_pps = strtoull(argv[++i], NULL, 10);
             if (rate_pps == 0)
@@ -176,7 +179,11 @@ int main(int argc, char **argv)
     __u32 zero = 0;
     bpf_map_update_elem(bpf_map__fd(skel->maps.config_map), &zero, &cfg, BPF_ANY);
 
-    int ml_fd = bpf_program__fd(skel->progs.eshield_ml_tail);
+    int ml_fd = bpf_program__fd(skel->progs.eshield_ml_dt_tail);
+    if (strcmp(ml_model, "rf") == 0)
+        ml_fd = bpf_program__fd(skel->progs.eshield_ml_rf_tail);
+    else if (strcmp(ml_model, "nn") == 0)
+        ml_fd = bpf_program__fd(skel->progs.eshield_ml_nn_tail);
     bpf_map_update_elem(bpf_map__fd(skel->maps.tail_progs), &zero, &ml_fd, BPF_ANY);
 
     struct eshield_keys keys = {
@@ -207,10 +214,10 @@ int main(int argc, char **argv)
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
-    printf("eShield attached on %s (%s, udp_port=%u, server_id=%u, enforce_cid=%u, bloom=%u, on_demand=%u, rate_pps=%llu)\n",
+    printf("eShield attached on %s (%s, udp_port=%u, server_id=%u, enforce_cid=%u, bloom=%u, on_demand=%u, model=%s, rate_pps=%llu)\n",
            ifname, xdp_flags == XDP_FLAGS_DRV_MODE ? "drv" : "skb",
            cfg.udp_port, cfg.server_id, cfg.enforce_cid, cfg.enable_bloom,
-           cfg.on_demand, (unsigned long long)rate_pps);
+           cfg.on_demand, ml_model, (unsigned long long)rate_pps);
     fflush(stdout);
 
     __u32 last_epoch = current_epoch();
