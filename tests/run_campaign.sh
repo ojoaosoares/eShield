@@ -160,49 +160,60 @@ EOF
   echo "$exp,$def,$model,$atk,$cores,$rep,$qps,$atk_pps,$cpu_pct,$es_stats" >> "$CSV"
 }
 
-deploy_all
+if [ "${SKIP_DEPLOY:-0}" -eq 0 ]; then
+  deploy_all
+fi
 
-# E1 & E2: Knot UDP vs DoQ Native vs eShield always-on vs eShield on-demand
-for R in $(seq 1 $REPS); do
-  for A in none initial bad-token short; do
-    setup_knot_doq udp
-    run_point "E1_E2" "knot_udp" "none" "$A" "16" "$R"
-    run_point "E1_E2" "doq_native" "none" "$A" "16" "$R"
-    run_point "E1_E2" "eshield_always_on" "none" "$A" "16" "$R"
-    run_point "E1_E2" "eshield_on_demand" "dt" "$A" "16" "$R"
-  done
-done
+STAGE="${CAMPAIGN_STAGE:-all}"
 
-setup_knot_doq afxdp
-for R in $(seq 1 $REPS); do
-  for A in none initial bad-token short; do
-    run_point "E1_E2_afxdp" "knot_afxdp" "none" "$A" "16" "$R"
-  done
-done
-
-# E4: Model comparison under attack (dt vs rf vs nn)
-for M in dt rf nn; do
+if [ "$STAGE" = "all" ] || [ "$STAGE" = "e1_e2" ]; then
+  # E1 & E2: Knot UDP vs DoQ Native vs eShield always-on vs eShield on-demand
   for R in $(seq 1 $REPS); do
-    run_point "E4_models" "eshield_on_demand" "$M" "initial" "16" "$R"
+    for A in none initial bad-token short; do
+      setup_knot_doq udp
+      run_point "E1_E2" "knot_udp" "none" "$A" "16" "$R"
+      run_point "E1_E2" "doq_native" "none" "$A" "16" "$R"
+      run_point "E1_E2" "eshield_always_on" "none" "$A" "16" "$R"
+      run_point "E1_E2" "eshield_on_demand" "dt" "$A" "16" "$R"
+    done
   done
-done
+fi
 
-# E5: Multicore kfunc scaling (1, 2, 4, 8, 16)
-for C in 1 2 4 8 16; do
+if [ "$STAGE" = "all" ] || [ "$STAGE" = "post_e1_e2" ]; then
+  if setup_knot_doq afxdp; then
+    for R in $(seq 1 $REPS); do
+      for A in none initial bad-token short; do
+        run_point "E1_E2_afxdp" "knot_afxdp" "none" "$A" "16" "$R"
+      done
+    done
+  else
+    echo "WARN: knot_afxdp failed to start; skipping E1_E2_afxdp" >&2
+  fi
+
+  # E4: Model comparison under attack (dt vs rf vs nn)
+  for M in dt rf nn; do
+    for R in $(seq 1 $REPS); do
+      run_point "E4_models" "eshield_on_demand" "$M" "initial" "16" "$R"
+    done
+  done
+
+  # E5: Multicore kfunc scaling (1, 2, 4, 8, 16)
+  for C in 1 2 4 8 16; do
+    for R in $(seq 1 $REPS); do
+      run_point "E5_scaling" "eshield_always_on" "none" "initial" "$C" "$R"
+    done
+  done
+
+  # E6: HTTP/3 quiche baselines (quiche --no-retry, quiche userspace Retry, AF_XDP Retry, eShield+quiche)
   for R in $(seq 1 $REPS); do
-    run_point "E5_scaling" "eshield_always_on" "none" "initial" "$C" "$R"
+    for A in none initial bad-token short; do
+      run_point "E6_h3" "quiche_no_retry" "none" "$A" "16" "$R"
+      run_point "E6_h3" "quiche_userspace_retry" "none" "$A" "16" "$R"
+      run_point "E6_h3" "afxdp_quiche_retry" "none" "$A" "16" "$R"
+      run_point "E6_h3" "eshield_quiche_always" "none" "$A" "16" "$R"
+      run_point "E6_h3" "eshield_quiche_ondemand" "dt" "$A" "16" "$R"
+    done
   done
-done
-
-# E6: HTTP/3 quiche baselines (quiche --no-retry, quiche userspace Retry, AF_XDP Retry, eShield+quiche)
-for R in $(seq 1 $REPS); do
-  for A in none initial bad-token short; do
-    run_point "E6_h3" "quiche_no_retry" "none" "$A" "16" "$R"
-    run_point "E6_h3" "quiche_userspace_retry" "none" "$A" "16" "$R"
-    run_point "E6_h3" "afxdp_quiche_retry" "none" "$A" "16" "$R"
-    run_point "E6_h3" "eshield_quiche_always" "none" "$A" "16" "$R"
-    run_point "E6_h3" "eshield_quiche_ondemand" "dt" "$A" "16" "$R"
-  done
-done
+fi
 
 echo "Campaign complete -> $CSV"
