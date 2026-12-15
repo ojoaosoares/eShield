@@ -63,7 +63,7 @@ run_point() {
 
   if [[ "$def" == eshield_* ]] || [ "$def" = "doq_native" ]; then
     ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
-      "sudo systemctl stop knot 2>/dev/null || true; sudo killall doq_server 2>/dev/null || true; cd ~/eShield && nohup ./bin/doq_server ${SRV_IP} ${PORT} /tmp/doq_cert.pem /tmp/doq_key.pem </dev/null >/tmp/doq.log 2>&1 & sleep 0.5"
+      "sudo systemctl stop knot 2>/dev/null || true; sudo killall doq_server 2>/dev/null || true; cd ~/eShield && sudo setsid -f ./bin/doq_server ${SRV_IP} ${PORT} /tmp/doq_cert.pem /tmp/doq_key.pem </dev/null >/tmp/doq.log 2>&1; sleep 0.5"
   fi
 
   if [[ "$def" == eshield_* ]]; then
@@ -75,7 +75,7 @@ run_point() {
       flags="$flags --on-demand --model $model --rate-pps 5000"
     fi
     ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
-      "cd ~/eShield && sudo nohup ./bin/eshield $iface $flags </dev/null >/tmp/es.log 2>&1 & sleep 1"
+      "cd ~/eShield && sudo setsid -f ./bin/eshield $iface $flags </dev/null >/tmp/es.log 2>&1; sleep 1"
   fi
 
   ssh -o ConnectTimeout=20 "jsoares@${SERVER}.utah.cloudlab.us" \
