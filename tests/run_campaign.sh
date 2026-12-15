@@ -115,8 +115,8 @@ run_point() {
   local atk_tmp
   atk_tmp=$(mktemp)
   if [ "$atk" != "none" ]; then
-    ssh -o ConnectTimeout=20 "jsoares@${ATTACKER}.utah.cloudlab.us" \
-      "cd ~/eShield && ./bin/flood_quic $SRV_IP $target_port $atk $DUR 8" > "$atk_tmp" &
+    ssh $SSH_OPTS "jsoares@${ATTACKER}.utah.cloudlab.us" \
+      "cd ~/eShield && ./bin/flood_quic $SRV_IP $target_port $atk $DUR 32" > "$atk_tmp" &
   fi
 
   local cli_tmp
