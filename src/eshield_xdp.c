@@ -123,15 +123,16 @@ static __always_inline __u64 cid_mac(__u32 k0, __u32 k1, const struct eshield_ci
     return eshield_siphash64(k0, k1, m0, m1, 0, 0);
 }
 
-/* Returns 1 if token was already seen (replay), 0 if first use. */
+/* Counting Bloom (8-bit saturating counters, threshold ESHIELD_BLOOM_MAX_USES):
+ * allows legitimate multi-Initial handshakes (kdig/quiche) while blocking floods. */
 static __always_inline int bloom_check_and_set(__u32 active_bloom, __u64 mac)
 {
-    __u32 bit1 = (__u32)mac & ESHIELD_BLOOM_BITMASK;
-    __u32 bit2 = (__u32)(mac >> 32) & ESHIELD_BLOOM_BITMASK;
-    __u32 idx1 = bit1 >> 6;
-    __u32 idx2 = bit2 >> 6;
-    __u64 mask1 = 1ULL << (bit1 & 63U);
-    __u64 mask2 = 1ULL << (bit2 & 63U);
+    __u32 s1 = (__u32)mac & ESHIELD_BLOOM_SLOTMASK;
+    __u32 s2 = (__u32)(mac >> 32) & ESHIELD_BLOOM_SLOTMASK;
+    __u32 idx1 = s1 >> 3;
+    __u32 idx2 = s2 >> 3;
+    __u32 sh1 = (s1 & 7U) << 3;
+    __u32 sh2 = (s2 & 7U) << 3;
 
     void *map = active_bloom ? (void *)&bloom_b : (void *)&bloom_a;
     __u64 *w1 = bpf_map_lookup_elem(map, &idx1);
@@ -139,9 +140,16 @@ static __always_inline int bloom_check_and_set(__u32 active_bloom, __u64 mac)
     if (!w1 || !w2)
         return 0;
 
-    __u64 old1 = __sync_fetch_and_or(w1, mask1);
-    __u64 old2 = __sync_fetch_and_or(w2, mask2);
-    return ((old1 & mask1) && (old2 & mask2)) ? 1 : 0;
+    __u32 c1 = (__u32)((*w1 >> sh1) & 0xffU);
+    __u32 c2 = (__u32)((*w2 >> sh2) & 0xffU);
+    if (c1 >= ESHIELD_BLOOM_MAX_USES && c2 >= ESHIELD_BLOOM_MAX_USES)
+        return 1;
+
+    if (c1 < 200U)
+        __sync_fetch_and_add(w1, 1ULL << sh1);
+    if (c2 < 200U)
+        __sync_fetch_and_add(w2, 1ULL << sh2);
+    return 0;
 }
 
 static __always_inline const struct eshield_keys *get_keys(void)

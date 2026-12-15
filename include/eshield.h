@@ -11,9 +11,11 @@
 #define ESHIELD_TOKEN_LEN     37
 #define ESHIELD_EPOCH_SHIFT   30 /* ~1.07s epochs from CLOCK_MONOTONIC / bpf_ktime_get_ns() */
 
-/* Rotating Bloom filter: 65536 * 64 = 4,194,304 bits (512 KB per slot). */
-#define ESHIELD_BLOOM_WORDS   65536
-#define ESHIELD_BLOOM_BITMASK ((ESHIELD_BLOOM_WORDS * 64U) - 1U)
+/* Rotating Counting Bloom filter: 65536 * 8 = 524,288 8-bit counters (512 KB per slot). */
+#define ESHIELD_BLOOM_WORDS    65536
+#define ESHIELD_BLOOM_BITMASK  ((ESHIELD_BLOOM_WORDS * 64U) - 1U)
+#define ESHIELD_BLOOM_SLOTMASK ((ESHIELD_BLOOM_WORDS * 8U) - 1U)
+#define ESHIELD_BLOOM_MAX_USES 16U
 
 /* Reactive XDP ML window: 64 packets/window, 1-in-8 packet feature sampling. */
 #define ESHIELD_WIN_PKTS      64U
