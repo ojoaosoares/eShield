@@ -15,14 +15,25 @@
 #define ESHIELD_BLOOM_WORDS   65536
 #define ESHIELD_BLOOM_BITMASK ((ESHIELD_BLOOM_WORDS * 64U) - 1U)
 
+/* Reactive XDP ML window: 64 packets/window, 1-in-8 packet feature sampling. */
+#define ESHIELD_WIN_PKTS      64U
+#define ESHIELD_SAMPLE_MASK   7U
+#define ESHIELD_DRAIN_WINS    4U
+
+enum eshield_state {
+    ESHIELD_STATE_OFF = 0,      /* Normal traffic: zero-RTT XDP_PASS */
+    ESHIELD_STATE_ACTIVE = 1,   /* Under attack: emit Retry + Bloom + DCID MAC */
+    ESHIELD_STATE_DRAINING = 2, /* Attack ended: stop new Retries, keep validating issued tokens/CIDs */
+};
+
 struct eshield_config {
+    __u64 rate_thresh_ns; /* Max window duration (ns) for ESHIELD_WIN_PKTS to trigger ML */
     __u16 udp_port;       /* Host byte order (e.g. 853 for DoQ, 443 for HTTP/3) */
     __u8  server_id;      /* Embedded in generated Retry SCID */
     __u8  enforce_cid;    /* 1 = drop Short Header packets with invalid DCID MAC */
     __u8  enable_bloom;   /* 1 = enforce one-time Retry Token via rotating Bloom filter */
-    __u8  on_demand;      /* 1 = bypass Retry/CID checks until attack_mode == 1 */
-    __u8  attack_mode;    /* Controlled by ML detector when on_demand == 1 */
-    __u8  pad;
+    __u8  on_demand;      /* 1 = reactive XDP ML state machine (OFF -> ACTIVE -> DRAINING -> OFF) */
+    __u8  pad[2];
 };
 
 struct eshield_keys {
@@ -43,16 +54,23 @@ struct eshield_stats {
     __u64 short_valid;
     __u64 short_dropped;
     __u64 crypto_fail;
-    /* Window telemetry for ML on-demand detector */
-    __u64 udp_pkts;
-    __u64 udp_bytes;
-    __u64 hdr_bytes;
-    __u64 max_seg_len;
-    __u64 min_seg_len;
-    __u64 dcid_len_sum;
-    __u64 scid_len_sum;
-    __u64 cid_samples;
-    __u64 short_rx;
+    __u64 ml_evals;
+    /* Per-CPU reactive ML window (zero userspace timer) */
+    __u64 win_start_ns;
+    __u32 win_pkts;
+    __u32 win_samples;
+    __u64 win_bytes;
+    __u64 win_hdr_bytes;
+    __u32 win_max_seg;
+    __u32 win_min_seg;
+    __u32 win_initial;
+    __u32 win_short;
+    __u32 win_dcid_sum;
+    __u32 win_scid_sum;
+    __u32 win_cid_cnt;
+    __u32 state;          /* enum eshield_state */
+    __u32 drain_cnt;
+    __u32 pad;
 };
 
 struct eshield_token {

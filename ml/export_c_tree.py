@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Generate include/eshield_dt.h from ml/dt_rules.json."""
+"""Generate integer-only XDP-compatible include/eshield_dt.h from ml/dt_rules.json.
+All feature values passed to eshield_dt_predict_xdp() are scaled by 1000 (__s64).
+"""
 import json
 
 with open("ml/dt_rules.json") as f:
@@ -11,8 +13,8 @@ def emit(node, indent=1):
     if "leaf" in node:
         return f"{pad}return {node['leaf']};\n"
     idx = node["feature_idx"]
-    thr = node["threshold"]
-    out = f"{pad}if (f[{idx}] <= {thr:.4f}f) {{\n"
+    thr_scaled = int(round(node["threshold"] * 1000.0))
+    out = f"{pad}if (f[{idx}] <= {thr_scaled}LL) {{\n"
     out += emit(node["left"], indent + 1)
     out += f"{pad}}} else {{\n"
     out += emit(node["right"], indent + 1)
@@ -21,11 +23,11 @@ def emit(node, indent=1):
 
 
 code = (
-    "/* Auto-generated from ml/dt_rules.json (BCCC QUIC 2025 DecisionTree). */\n"
+    "/* Auto-generated integer DecisionTree for XDP (features scaled by 1000). */\n"
     "#ifndef ESHIELD_DT_H\n"
     "#define ESHIELD_DT_H\n\n"
     "#define ESHIELD_DT_NFEAT 21\n\n"
-    "static inline int eshield_dt_predict(const float f[ESHIELD_DT_NFEAT])\n"
+    "static __always_inline int eshield_dt_predict_xdp(const __s64 f[ESHIELD_DT_NFEAT])\n"
     "{\n"
     + emit(root, 1)
     + "}\n\n"
@@ -34,4 +36,4 @@ code = (
 
 with open("include/eshield_dt.h", "w") as f:
     f.write(code)
-print("Generated include/eshield_dt.h")
+print("Generated integer XDP include/eshield_dt.h")

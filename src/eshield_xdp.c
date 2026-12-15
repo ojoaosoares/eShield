@@ -15,6 +15,7 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
 #include "eshield.h"
+#include "eshield_dt.h"
 
 extern int bpf_xdp_quic_retry_tag(const void *aad, __u32 aad__sz,
                                   void *tag_out, __u32 tag_out__sz) __ksym __weak;
@@ -125,8 +126,9 @@ static __always_inline int handle_short_header(const struct eshield_config *cfg,
                                                struct eshield_stats *st,
                                                __u8 *quic, void *data_end)
 {
-    st->short_rx++;
-    if ((cfg->on_demand && !cfg->attack_mode) || !cfg->enforce_cid)
+    if (!cfg->enforce_cid)
+        return XDP_PASS;
+    if (cfg->on_demand && st->state == ESHIELD_STATE_OFF)
         return XDP_PASS;
 
     if ((void *)(quic + 1 + ESHIELD_CID_LEN) > data_end) {
@@ -300,6 +302,106 @@ static __always_inline int emit_retry(struct xdp_md *ctx,
     return XDP_TX;
 }
 
+static __always_inline void reactive_ml_step(const struct eshield_config *cfg,
+                                             struct eshield_stats *st,
+                                             __u64 now_ns, __u32 seg_len,
+                                             __u8 is_initial, __u8 is_short,
+                                             __u8 dcid_len, __u8 scid_len)
+{
+    if (!cfg->on_demand)
+        return;
+
+    if (st->win_pkts == 0)
+        st->win_start_ns = now_ns;
+    st->win_pkts++;
+
+    /* Sample 1 in 8 packets at high rate to avoid per-packet telemetry overhead. */
+    if ((st->win_pkts & ESHIELD_SAMPLE_MASK) == 0) {
+        st->win_samples++;
+        st->win_bytes += seg_len;
+        if (seg_len > st->win_max_seg)
+            st->win_max_seg = seg_len;
+        if (st->win_min_seg == 0 || seg_len < st->win_min_seg)
+            st->win_min_seg = seg_len;
+        if (is_initial) {
+            st->win_initial++;
+            st->win_hdr_bytes += 7U + dcid_len + scid_len;
+            st->win_dcid_sum += dcid_len;
+            st->win_scid_sum += scid_len;
+            st->win_cid_cnt++;
+        } else if (is_short) {
+            st->win_short++;
+            st->win_hdr_bytes += 1U + ESHIELD_CID_LEN;
+        }
+    }
+
+    if (st->win_pkts < ESHIELD_WIN_PKTS)
+        return;
+
+    __u64 dt_ns = now_ns - st->win_start_ns;
+    if (dt_ns == 0)
+        dt_ns = 1;
+
+    int pred = 0;
+    /* Rate gate: skip ML inference entirely when packet rate is low. */
+    if (dt_ns <= cfg->rate_thresh_ns && st->win_samples > 0) {
+        __u64 samp = st->win_samples;
+        __u64 pps = ((__u64)st->win_pkts * 1000000000ULL) / dt_ns;
+        __u64 bps = ((st->win_bytes << 3) * 1000000000ULL) / dt_ns;
+        __s64 f[ESHIELD_DT_NFEAT] = {};
+
+        f[0]  = st->win_cid_cnt ? ((__s64)st->win_dcid_sum * 1000LL) / st->win_cid_cnt : 8000LL;
+        f[1]  = st->win_cid_cnt ? ((__s64)st->win_scid_sum * 1000LL) / st->win_cid_cnt : 0LL;
+        f[2]  = (__s64)st->win_pkts * 1000LL;
+        f[3]  = f[2];
+        f[4]  = 0;
+        f[5]  = (__s64)st->win_bytes * 1000LL;
+        f[6]  = (__s64)bps * 1000LL;
+        f[7]  = (__s64)pps * 1000LL;
+        f[8]  = (__s64)(st->win_initial << 3) * 1000LL;
+        f[9]  = 0;
+        f[10] = 0;
+        f[11] = (__s64)(st->win_short << 3) * 1000LL;
+        f[12] = f[8];
+        f[13] = ((__s64)st->win_initial * 1000000LL) / samp;
+        f[14] = ((__s64)st->win_short * 1000000LL) / samp;
+        f[15] = f[13];
+        f[16] = ((__s64)st->win_bytes * 1000LL) / samp;
+        f[17] = (__s64)st->win_max_seg * 1000LL;
+        f[18] = (__s64)st->win_min_seg * 1000LL;
+        f[19] = ((__s64)st->win_hdr_bytes * 1000LL) / samp;
+        f[20] = (cfg->udp_port == 443) ? 1000LL : 0LL;
+
+        st->ml_evals++;
+        pred = eshield_dt_predict_xdp(f);
+    }
+
+    if (pred) {
+        st->state = ESHIELD_STATE_ACTIVE;
+        st->drain_cnt = ESHIELD_DRAIN_WINS;
+    } else if (st->state == ESHIELD_STATE_ACTIVE) {
+        st->state = ESHIELD_STATE_DRAINING;
+        st->drain_cnt = ESHIELD_DRAIN_WINS;
+    } else if (st->state == ESHIELD_STATE_DRAINING) {
+        if (st->drain_cnt > 1)
+            st->drain_cnt--;
+        else
+            st->state = ESHIELD_STATE_OFF;
+    }
+
+    st->win_pkts = 0;
+    st->win_samples = 0;
+    st->win_bytes = 0;
+    st->win_hdr_bytes = 0;
+    st->win_max_seg = 0;
+    st->win_min_seg = 0;
+    st->win_initial = 0;
+    st->win_short = 0;
+    st->win_dcid_sum = 0;
+    st->win_scid_sum = 0;
+    st->win_cid_cnt = 0;
+}
+
 SEC("xdp")
 int eshield_quic_xdp(struct xdp_md *ctx)
 {
@@ -332,17 +434,12 @@ int eshield_quic_xdp(struct xdp_md *ctx)
     if ((void *)(quic + 1) > data_end)
         return XDP_DROP;
 
-    __u64 udp_len = (__u64)(data_end - (void *)quic);
-    st->udp_pkts++;
-    st->udp_bytes += udp_len;
-    if (udp_len > st->max_seg_len)
-        st->max_seg_len = udp_len;
-    if (st->min_seg_len == 0 || udp_len < st->min_seg_len)
-        st->min_seg_len = udp_len;
+    __u64 now_ns = bpf_ktime_get_ns();
+    __u32 udp_len = (__u32)(data_end - (void *)quic);
 
     __u8 b0 = quic[0];
     if (!(b0 & 0x80U)) {
-        st->hdr_bytes += 1 + ESHIELD_CID_LEN;
+        reactive_ml_step(cfg, st, now_ns, udp_len, 0, 1, 0, 0);
         return handle_short_header(cfg, keys, st, quic, data_end);
     }
 
@@ -400,17 +497,17 @@ int eshield_quic_xdp(struct xdp_md *ctx)
         return XDP_DROP;
     }
 
-    st->dcid_len_sum += dcid_len;
-    st->scid_len_sum += scid_len;
-    st->cid_samples++;
-    st->hdr_bytes += 7 + dcid_len + scid_len;
+    reactive_ml_step(cfg, st, now_ns, udp_len, 1, 0, dcid_len, scid_len);
 
-    if (cfg->on_demand && !cfg->attack_mode)
+    if (cfg->on_demand && st->state == ESHIELD_STATE_OFF)
         return XDP_PASS;
 
-    __u32 cur_epoch = (__u32)(bpf_ktime_get_ns() >> ESHIELD_EPOCH_SHIFT);
+    __u32 cur_epoch = (__u32)(now_ns >> ESHIELD_EPOCH_SHIFT);
 
     if (token_len == 0) {
+        /* In DRAINING, stop issuing new Retries so benign clients pay 0 RTT. */
+        if (cfg->on_demand && st->state == ESHIELD_STATE_DRAINING)
+            return XDP_PASS;
         return emit_retry(ctx, cfg, keys, st, cur_epoch,
                           odcid, dcid_len, client_scid, scid_len, ip->saddr);
     }

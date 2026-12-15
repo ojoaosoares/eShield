@@ -18,7 +18,6 @@
 #include <unistd.h>
 
 #include "eshield.h"
-#include "eshield_dt.h"
 #include "eshield_xdp.skel.h"
 
 static volatile sig_atomic_t running = 1;
@@ -61,7 +60,7 @@ static void clear_bloom_map(int map_fd)
         bpf_map_update_elem(map_fd, &i, &zero, BPF_ANY);
 }
 
-static void read_stats(int map_fd, struct eshield_stats *tot)
+static void print_stats(int map_fd)
 {
     int ncpus = libbpf_num_possible_cpus();
     if (ncpus <= 0)
@@ -72,42 +71,34 @@ static void read_stats(int map_fd, struct eshield_stats *tot)
         return;
 
     __u32 zero = 0;
-    memset(tot, 0, sizeof(*tot));
+    struct eshield_stats tot = {};
+    __u32 max_state = ESHIELD_STATE_OFF;
     if (bpf_map_lookup_elem(map_fd, &zero, vals) == 0) {
         for (int i = 0; i < ncpus; i++) {
-            tot->initial_rx    += vals[i].initial_rx;
-            tot->retry_tx      += vals[i].retry_tx;
-            tot->token_valid   += vals[i].token_valid;
-            tot->token_invalid += vals[i].token_invalid;
-            tot->token_replay  += vals[i].token_replay;
-            tot->short_valid   += vals[i].short_valid;
-            tot->short_dropped += vals[i].short_dropped;
-            tot->crypto_fail   += vals[i].crypto_fail;
-            tot->udp_pkts      += vals[i].udp_pkts;
-            tot->udp_bytes     += vals[i].udp_bytes;
-            tot->hdr_bytes     += vals[i].hdr_bytes;
-            tot->dcid_len_sum  += vals[i].dcid_len_sum;
-            tot->scid_len_sum  += vals[i].scid_len_sum;
-            tot->cid_samples   += vals[i].cid_samples;
-            tot->short_rx      += vals[i].short_rx;
-            if (vals[i].max_seg_len > tot->max_seg_len)
-                tot->max_seg_len = vals[i].max_seg_len;
-            if (vals[i].min_seg_len &&
-                (tot->min_seg_len == 0 || vals[i].min_seg_len < tot->min_seg_len))
-                tot->min_seg_len = vals[i].min_seg_len;
+            tot.initial_rx    += vals[i].initial_rx;
+            tot.retry_tx      += vals[i].retry_tx;
+            tot.token_valid   += vals[i].token_valid;
+            tot.token_invalid += vals[i].token_invalid;
+            tot.token_replay  += vals[i].token_replay;
+            tot.short_valid   += vals[i].short_valid;
+            tot.short_dropped += vals[i].short_dropped;
+            tot.crypto_fail   += vals[i].crypto_fail;
+            tot.ml_evals      += vals[i].ml_evals;
+            if (vals[i].state == ESHIELD_STATE_ACTIVE)
+                max_state = ESHIELD_STATE_ACTIVE;
+            else if (vals[i].state == ESHIELD_STATE_DRAINING && max_state == ESHIELD_STATE_OFF)
+                max_state = ESHIELD_STATE_DRAINING;
         }
     }
-    free(vals);
-}
 
-static void print_stats(int map_fd, __u8 attack_mode)
-{
-    struct eshield_stats tot = {};
-    read_stats(map_fd, &tot);
-    printf("[eShield stats] attack_mode=%u initial_rx=%llu retry_tx=%llu token_valid=%llu "
-           "token_invalid=%llu token_replay=%llu short_valid=%llu "
-           "short_dropped=%llu crypto_fail=%llu\n",
-           attack_mode,
+    const char *sname = max_state == ESHIELD_STATE_ACTIVE ? "ACTIVE" :
+                        (max_state == ESHIELD_STATE_DRAINING ? "DRAINING" : "OFF");
+
+    printf("[eShield stats] state=%s ml_evals=%llu initial_rx=%llu retry_tx=%llu "
+           "token_valid=%llu token_invalid=%llu token_replay=%llu "
+           "short_valid=%llu short_dropped=%llu crypto_fail=%llu\n",
+           sname,
+           (unsigned long long)tot.ml_evals,
            (unsigned long long)tot.initial_rx,
            (unsigned long long)tot.retry_tx,
            (unsigned long long)tot.token_valid,
@@ -117,51 +108,14 @@ static void print_stats(int map_fd, __u8 attack_mode)
            (unsigned long long)tot.short_dropped,
            (unsigned long long)tot.crypto_fail);
     fflush(stdout);
-}
-
-static int eval_ml_window(const struct eshield_stats *prev,
-                          const struct eshield_stats *cur,
-                          __u16 udp_port)
-{
-    __u64 dp = cur->udp_pkts - prev->udp_pkts;
-    if (dp < 5)
-        return 0;
-    __u64 db = cur->udp_bytes - prev->udp_bytes;
-    __u64 d_init = cur->initial_rx - prev->initial_rx;
-    __u64 d_short = cur->short_rx - prev->short_rx;
-    __u64 d_hdr = cur->hdr_bytes - prev->hdr_bytes;
-    __u64 d_cid = cur->cid_samples - prev->cid_samples;
-
-    float f[ESHIELD_DT_NFEAT] = {};
-    f[0] = d_cid ? (float)(cur->dcid_len_sum - prev->dcid_len_sum) / (float)d_cid : 8.0f;
-    f[1] = d_cid ? (float)(cur->scid_len_sum - prev->scid_len_sum) / (float)d_cid : 0.0f;
-    f[2] = (float)dp;
-    f[3] = (float)dp;
-    f[4] = 0.0f;
-    f[5] = (float)db;
-    f[6] = (float)db;
-    f[7] = (float)dp;
-    f[8] = (float)d_init;
-    f[9] = 0.0f;
-    f[10] = 0.0f;
-    f[11] = (float)d_short;
-    f[12] = (float)d_init;
-    f[13] = dp ? (float)d_init / (float)dp : 0.0f;
-    f[14] = dp ? (float)d_short / (float)dp : 0.0f;
-    f[15] = dp ? (float)d_init / (float)dp : 0.0f;
-    f[16] = (float)db / (float)dp;
-    f[17] = (float)cur->max_seg_len;
-    f[18] = (float)cur->min_seg_len;
-    f[19] = (float)d_hdr / (float)dp;
-    f[20] = (udp_port == 443) ? 1.0f : 0.0f;
-    return eshield_dt_predict(f);
+    free(vals);
 }
 
 static void usage(const char *prog)
 {
     fprintf(stderr,
             "Usage: %s <iface> [--port N] [--server-id N] [--enforce-cid] "
-            "[--no-bloom] [--on-demand] [--skb]\n",
+            "[--no-bloom] [--on-demand] [--rate-pps N] [--skb]\n",
             prog);
 }
 
@@ -173,13 +127,13 @@ int main(int argc, char **argv)
     }
 
     const char *ifname = argv[1];
+    __u64 rate_pps = 5000;
     struct eshield_config cfg = {
         .udp_port = 853,
         .server_id = 1,
         .enforce_cid = 0,
         .enable_bloom = 1,
         .on_demand = 0,
-        .attack_mode = 1,
     };
     __u32 xdp_flags = XDP_FLAGS_DRV_MODE;
 
@@ -194,7 +148,10 @@ int main(int argc, char **argv)
             cfg.enable_bloom = 0;
         } else if (strcmp(argv[i], "--on-demand") == 0) {
             cfg.on_demand = 1;
-            cfg.attack_mode = 0;
+        } else if (strcmp(argv[i], "--rate-pps") == 0 && i + 1 < argc) {
+            rate_pps = strtoull(argv[++i], NULL, 10);
+            if (rate_pps == 0)
+                rate_pps = 1;
         } else if (strcmp(argv[i], "--skb") == 0) {
             xdp_flags = XDP_FLAGS_SKB_MODE;
         } else {
@@ -202,6 +159,7 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+    cfg.rate_thresh_ns = ((__u64)ESHIELD_WIN_PKTS * 1000000000ULL) / rate_pps;
 
     int ifindex = (int)if_nametoindex(ifname);
     if (!ifindex) {
@@ -246,15 +204,14 @@ int main(int argc, char **argv)
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
-    printf("eShield attached on %s (%s, udp_port=%u, server_id=%u, enforce_cid=%u, bloom=%u, on_demand=%u)\n",
+    printf("eShield attached on %s (%s, udp_port=%u, server_id=%u, enforce_cid=%u, bloom=%u, on_demand=%u, rate_pps=%llu)\n",
            ifname, xdp_flags == XDP_FLAGS_DRV_MODE ? "drv" : "skb",
-           cfg.udp_port, cfg.server_id, cfg.enforce_cid, cfg.enable_bloom, cfg.on_demand);
+           cfg.udp_port, cfg.server_id, cfg.enforce_cid, cfg.enable_bloom,
+           cfg.on_demand, (unsigned long long)rate_pps);
     fflush(stdout);
 
     __u32 last_epoch = current_epoch();
-    int sec = 0, cooldown = 0;
-    struct eshield_stats prev_st = {};
-    read_stats(bpf_map__fd(skel->maps.stats_map), &prev_st);
+    int sec = 0;
 
     while (running) {
         sleep(1);
@@ -283,33 +240,11 @@ int main(int argc, char **argv)
             last_epoch = ep;
         }
 
-        if (cfg.on_demand) {
-            struct eshield_stats cur_st = {};
-            read_stats(bpf_map__fd(skel->maps.stats_map), &cur_st);
-            int pred = eval_ml_window(&prev_st, &cur_st, cfg.udp_port);
-            prev_st = cur_st;
-            if (pred) {
-                cooldown = 5;
-                if (!cfg.attack_mode) {
-                    cfg.attack_mode = 1;
-                    bpf_map_update_elem(bpf_map__fd(skel->maps.config_map), &zero, &cfg, BPF_ANY);
-                    printf("[eShield ML] attack detected -> attack_mode=1\n");
-                }
-            } else if (cooldown > 0) {
-                cooldown--;
-                if (cooldown == 0 && cfg.attack_mode) {
-                    cfg.attack_mode = 0;
-                    bpf_map_update_elem(bpf_map__fd(skel->maps.config_map), &zero, &cfg, BPF_ANY);
-                    printf("[eShield ML] traffic normal -> attack_mode=0\n");
-                }
-            }
-        }
-
         if (sec % 5 == 0)
-            print_stats(bpf_map__fd(skel->maps.stats_map), cfg.attack_mode);
+            print_stats(bpf_map__fd(skel->maps.stats_map));
     }
 
-    print_stats(bpf_map__fd(skel->maps.stats_map), cfg.attack_mode);
+    print_stats(bpf_map__fd(skel->maps.stats_map));
     bpf_xdp_detach(ifindex, xdp_flags, NULL);
     eshield_xdp__destroy(skel);
     return 0;
