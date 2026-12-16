@@ -17,9 +17,8 @@
 #define ESHIELD_BLOOM_SLOTMASK ((ESHIELD_BLOOM_WORDS * 8U) - 1U)
 #define ESHIELD_BLOOM_MAX_USES 16U
 
-/* Reactive XDP ML window: 16 pkts (1-in-2 sample) in OFF, 64 pkts (1-in-8) when active. */
+/* Reactive XDP ML window: 16 pkts in OFF, 64 pkts when active, 1-in-8 feature sampling. */
 #define ESHIELD_OFF_WIN_PKTS    16U
-#define ESHIELD_OFF_SAMPLE_MASK 1U
 #define ESHIELD_WIN_PKTS        64U
 #define ESHIELD_SAMPLE_MASK     7U
 #define ESHIELD_DRAIN_WINS      32U
