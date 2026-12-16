@@ -695,17 +695,13 @@ int eshield_quic_xdp(struct xdp_md *ctx)
         rs->client_ip = client_ip;
         rs->odcid_len = dcid_len;
         rs->client_scid_len = scid_len;
-        #pragma unroll
-        for (int i = 0; i < ESHIELD_MAX_CID_LEN; i++) {
-            if (i < dcid_len && (void *)(odcid_ptr + i + 1) <= data_end)
-                rs->odcid[i] = odcid_ptr[i];
-            else
-                rs->odcid[i] = 0;
-            if (i < scid_len && (void *)(scid_ptr + i + 1) <= data_end)
-                rs->client_scid[i] = scid_ptr[i];
-            else
-                rs->client_scid[i] = 0;
-        }
+        __u32 quic_off = sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct udphdr);
+        __builtin_memset(rs->odcid, 0, ESHIELD_MAX_CID_LEN);
+        __builtin_memset(rs->client_scid, 0, ESHIELD_MAX_CID_LEN);
+        if (dcid_len > 0 && dcid_len <= ESHIELD_MAX_CID_LEN)
+            bpf_xdp_load_bytes(ctx, quic_off + 6, rs->odcid, dcid_len);
+        if (scid_len > 0 && scid_len <= ESHIELD_MAX_CID_LEN)
+            bpf_xdp_load_bytes(ctx, quic_off + 7 + dcid_len, rs->client_scid, scid_len);
         /* Record ML telemetry before tail-calling Retry TX; Retry TX tail will
          * chain into the ML tail program if the window completed. */
         reactive_ml_record(cfg, st, udp_len, ml_meta);
