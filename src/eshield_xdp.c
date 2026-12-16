@@ -697,8 +697,14 @@ int eshield_quic_xdp(struct xdp_md *ctx)
         rs->client_scid_len = scid_len;
         #pragma unroll
         for (int i = 0; i < ESHIELD_MAX_CID_LEN; i++) {
-            rs->odcid[i] = (i < dcid_len) ? odcid_ptr[i] : 0;
-            rs->client_scid[i] = (i < scid_len) ? scid_ptr[i] : 0;
+            if (i < dcid_len && (void *)(odcid_ptr + i + 1) <= data_end)
+                rs->odcid[i] = odcid_ptr[i];
+            else
+                rs->odcid[i] = 0;
+            if (i < scid_len && (void *)(scid_ptr + i + 1) <= data_end)
+                rs->client_scid[i] = scid_ptr[i];
+            else
+                rs->client_scid[i] = 0;
         }
         /* Record ML telemetry before tail-calling Retry TX; Retry TX tail will
          * chain into the ML tail program if the window completed. */
