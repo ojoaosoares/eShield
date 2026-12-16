@@ -222,7 +222,9 @@ if [ "$STAGE" = "all" ] || [ "$STAGE" = "e7_knot" ]; then
     for A in none initial bad-token short; do
       setup_knot_doq udp
       run_point "E7_knot" "knot_udp" "none" "$A" "16" "$R"
+      setup_knot_doq udp
       run_point "E7_knot" "eshield_knot_always" "none" "$A" "16" "$R"
+      setup_knot_doq udp
       run_point "E7_knot" "eshield_knot_ondemand" "dt" "$A" "16" "$R"
     done
   done
