@@ -542,8 +542,10 @@ static __always_inline void reactive_ml_record(const struct eshield_config *cfg,
         st->win_start_ns = now_ns;
     st->win_pkts++;
 
-    /* Sample 1 in 8 packets at high rate to avoid per-packet telemetry overhead. */
-    if ((st->win_pkts & ESHIELD_SAMPLE_MASK) == 0) {
+    /* Sample 1 in 2 packets in OFF (16-pkt window) or 1 in 8 when active (64-pkt window)
+     * so every window yields ~8 feature samples while cutting t=0 burst 4x. */
+    __u32 sample_mask = (st->state == ESHIELD_STATE_OFF) ? ESHIELD_OFF_SAMPLE_MASK : ESHIELD_SAMPLE_MASK;
+    if ((st->win_pkts & sample_mask) == 0) {
         st->win_samples++;
         st->win_bytes += seg_len;
         if (seg_len > st->win_max_seg)
