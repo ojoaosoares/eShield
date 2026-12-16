@@ -9,7 +9,7 @@ SRV_IP="10.10.1.3"
 DOQ_PORT=853
 H3_PORT=4433
 DUR_BEN="${DUR_BEN:-30}"
-DUR_ATK="${DUR_ATK:-20}"
+DUR_ATK="${DUR_ATK:-8}"
 QUICHE_BIN="\$HOME/TurboRetry/server/receiver/quiche/quiche/target/release"
 SSH_OPTS="-o ConnectTimeout=20 -o ServerAliveInterval=10 -o ServerAliveCountMax=3"
 OUT_DIR="ml/datasets"
@@ -30,6 +30,12 @@ collect_point() {
   local proto="$1" scenario="$2" label="$3" dur="$4" cli_thr="$5" cli_hosts="$6" atk_mode="$7" atk_pps="$8"
   local port="$DOQ_PORT"
   [ "$proto" = "h3" ] && port="$H3_PORT"
+
+  local merged="${OUT_DIR}/dataset_${proto}.csv"
+  if [ -f "$merged" ] && grep -q "^${proto},${scenario}," "$merged" 2>/dev/null; then
+    echo "[${proto}] ${scenario} -> already collected, skipping"
+    return 0
+  fi
 
   start_server "$proto"
 
@@ -57,8 +63,11 @@ collect_point() {
 
   local local_raw="${OUT_DIR}/${proto}_${scenario}.raw.csv"
   ssh $SSH_OPTS "jsoares@${SERVER}.utah.cloudlab.us" \
-    "sudo killall -INT eshield 2>/dev/null || true; sleep 0.5"
-  scp -q $SSH_OPTS "jsoares@${SERVER}.utah.cloudlab.us:${remote_csv}" "$local_raw"
+    "sudo killall -INT eshield 2>/dev/null || true; sleep 0.5" || true
+  if ! scp -q $SSH_OPTS "jsoares@${SERVER}.utah.cloudlab.us:${remote_csv}" "$local_raw"; then
+    sleep 2
+    scp -q $SSH_OPTS "jsoares@${SERVER}.utah.cloudlab.us:${remote_csv}" "$local_raw" || return 0
+  fi
 
   local merged="${OUT_DIR}/dataset_${proto}.csv"
   if [ ! -f "$merged" ]; then
@@ -72,14 +81,12 @@ collect_point() {
 }
 
 for P in h3 doq; do
-  rm -f "${OUT_DIR}/dataset_${P}.csv"
-
   # Benign windows across low, medium, and peak concurrency
-  collect_point "$P" "benign_t1_1c"  0 "$DUR_BEN" 1  "amd240" "none" 0
   collect_point "$P" "benign_t2_1c"  0 "$DUR_BEN" 2  "amd240" "none" 0
   collect_point "$P" "benign_t4_2c"  0 "$DUR_BEN" 4  "$CLIENTS" "none" 0
   collect_point "$P" "benign_t8_2c"  0 "$DUR_BEN" 8  "$CLIENTS" "none" 0
   collect_point "$P" "benign_t16_2c" 0 "$DUR_BEN" 16 "$CLIENTS" "none" 0
+  collect_point "$P" "benign_t32_2c" 0 "$DUR_BEN" 32 "$CLIENTS" "none" 0
 
   # Attack windows across modes, rates, pure and mixed with benign clients
   for M in initial bad-token short mixed; do
