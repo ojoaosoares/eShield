@@ -130,11 +130,27 @@ static void print_stats(int map_fd, __u8 on_demand)
     free(vals);
 }
 
+static FILE *g_feat_csv = NULL;
+
+static int handle_feat_event(void *ctx, void *data, size_t data_sz)
+{
+    (void)ctx;
+    if (!g_feat_csv || data_sz < sizeof(struct eshield_feat_event))
+        return 0;
+    const struct eshield_feat_event *ev = data;
+    fprintf(g_feat_csv, "%llu,%u", (unsigned long long)ev->ts_ns, ev->cpu);
+    for (int i = 0; i < 21; i++)
+        fprintf(g_feat_csv, ",%lld", (long long)ev->f[i]);
+    fprintf(g_feat_csv, "\n");
+    return 0;
+}
+
 static void usage(const char *prog)
 {
     fprintf(stderr,
             "Usage: %s <iface> [--port N] [--server-id N] [--enforce-cid] "
-            "[--no-bloom] [--on-demand] [--model dt|rf|nn] [--rate-pps N] [--skb]\n",
+            "[--no-bloom] [--on-demand] [--passive] [--dump-features path] "
+            "[--model dt|rf|nn] [--rate-pps N] [--skb]\n",
             prog);
 }
 
@@ -148,6 +164,7 @@ int main(int argc, char **argv)
     const char *ifname = argv[1];
     __u64 rate_pps = 5000;
     const char *ml_model = "dt";
+    const char *dump_path = NULL;
     struct eshield_config cfg = {
         .udp_port = 853,
         .server_id = 1,
@@ -167,6 +184,13 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--no-bloom") == 0) {
             cfg.enable_bloom = 0;
         } else if (strcmp(argv[i], "--on-demand") == 0) {
+            cfg.on_demand = 1;
+        } else if (strcmp(argv[i], "--passive") == 0) {
+            cfg.on_demand = 1;
+            cfg.passive = 1;
+        } else if (strcmp(argv[i], "--dump-features") == 0 && i + 1 < argc) {
+            dump_path = argv[++i];
+            cfg.dump_features = 1;
             cfg.on_demand = 1;
         } else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
             ml_model = argv[++i];
@@ -243,11 +267,39 @@ int main(int argc, char **argv)
            cfg.on_demand, ml_model, (unsigned long long)rate_pps);
     fflush(stdout);
 
+    struct ring_buffer *rb = NULL;
+    if (dump_path) {
+        g_feat_csv = fopen(dump_path, "w");
+        if (!g_feat_csv) {
+            perror("fopen dump-features");
+            bpf_xdp_detach(ifindex, xdp_flags, NULL);
+            eshield_xdp__destroy(skel);
+            return 1;
+        }
+        fprintf(g_feat_csv, "ts_ns,cpu");
+        for (int i = 0; i < 21; i++)
+            fprintf(g_feat_csv, ",f%d", i);
+        fprintf(g_feat_csv, "\n");
+        rb = ring_buffer__new(bpf_map__fd(skel->maps.feat_rb), handle_feat_event, NULL, NULL);
+        if (!rb) {
+            fprintf(stderr, "Failed to create feat_rb ring buffer\n");
+            fclose(g_feat_csv);
+            bpf_xdp_detach(ifindex, xdp_flags, NULL);
+            eshield_xdp__destroy(skel);
+            return 1;
+        }
+    }
+
     __u32 last_epoch = current_epoch();
     int sec = 0;
 
     while (running) {
-        sleep(1);
+        if (rb) {
+            for (int t = 0; t < 10 && running; t++)
+                ring_buffer__poll(rb, 100);
+        } else {
+            sleep(1);
+        }
         sec++;
         __u32 ep = current_epoch();
         if (ep != last_epoch) {
@@ -274,9 +326,21 @@ int main(int argc, char **argv)
         }
 
         if (sec % 5 == 0)
-            print_stats(bpf_map__fd(skel->maps.stats_map), cfg.on_demand);
+            if (rb) {
+        ring_buffer__poll(rb, 0);
+        ring_buffer__free(rb);
+    }
+    if (g_feat_csv)
+        fclose(g_feat_csv);
+    print_stats(bpf_map__fd(skel->maps.stats_map), cfg.on_demand);
     }
 
+    if (rb) {
+        ring_buffer__poll(rb, 0);
+        ring_buffer__free(rb);
+    }
+    if (g_feat_csv)
+        fclose(g_feat_csv);
     print_stats(bpf_map__fd(skel->maps.stats_map), cfg.on_demand);
     bpf_xdp_detach(ifindex, xdp_flags, NULL);
     eshield_xdp__destroy(skel);

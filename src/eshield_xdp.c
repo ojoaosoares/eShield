@@ -107,6 +107,11 @@ struct {
     __type(value, __u64);
 } bloom_b SEC(".maps");
 
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 256 * 1024);
+} feat_rb SEC(".maps");
+
 static __always_inline __u16 ip_csum(struct iphdr *ip)
 {
     __u32 csum = 0;
@@ -412,9 +417,30 @@ static __always_inline void ml_extract_features(const struct eshield_config *cfg
     f[20] = (cfg->udp_port == 443) ? 1000LL : 0LL;
 }
 
-static __always_inline void ml_finish_window(struct eshield_stats *st, int pred,
-                                             __u64 now_ns)
+static __always_inline void dump_feat_event(const struct eshield_config *cfg,
+                                            __u64 now_ns,
+                                            const __s64 f[ESHIELD_DT_NFEAT])
 {
+    if (!cfg->dump_features)
+        return;
+    struct eshield_feat_event *ev = bpf_ringbuf_reserve(&feat_rb, sizeof(*ev), 0);
+    if (!ev)
+        return;
+    ev->ts_ns = now_ns;
+    ev->cpu = bpf_get_smp_processor_id();
+    ev->pad = 0;
+    #pragma unroll
+    for (int i = 0; i < ESHIELD_DT_NFEAT; i++)
+        ev->f[i] = f[i];
+    bpf_ringbuf_submit(ev, 0);
+}
+
+static __always_inline void ml_finish_window(struct eshield_stats *st, int pred,
+                                             __u64 now_ns, __u8 passive)
+{
+    if (passive)
+        goto reset_win;
+
     __u32 zero = 0;
     struct global_state *gs = bpf_map_lookup_elem(&global_state_map, &zero);
     __u32 cpu = bpf_get_smp_processor_id() & 63U;
@@ -457,6 +483,7 @@ static __always_inline void ml_finish_window(struct eshield_stats *st, int pred,
         }
     }
 
+reset_win:
     st->win_pkts = 0;
     st->win_samples = 0;
     st->win_bytes = 0;
@@ -492,8 +519,9 @@ int PROG_NAME(struct xdp_md *ctx) \
         pred = PREDICT_FN(f); \
         st->ml_ns += bpf_ktime_get_ns() - t0; \
         st->ml_evals++; \
+        dump_feat_event(cfg, now_ns, f); \
     } \
-    ml_finish_window(st, pred, now_ns); \
+    ml_finish_window(st, pred, now_ns, cfg->passive); \
     return (__s32)st->pending_rc; \
 }
 
@@ -521,8 +549,9 @@ int eshield_ml_nn_tail(struct xdp_md *ctx)
         pred = eshield_nn_predict_xdp(sc->f, sc);
         st->ml_ns += bpf_ktime_get_ns() - t0;
         st->ml_evals++;
+        dump_feat_event(cfg, now_ns, sc->f);
     }
-    ml_finish_window(st, pred, now_ns);
+    ml_finish_window(st, pred, now_ns, cfg->passive);
     return (__s32)st->pending_rc;
 }
 

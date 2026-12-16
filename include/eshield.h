@@ -35,7 +35,15 @@ struct eshield_config {
     __u8  enforce_cid;    /* 1 = drop Short Header packets with invalid DCID MAC */
     __u8  enable_bloom;   /* 1 = enforce one-time Retry Token via rotating Bloom filter */
     __u8  on_demand;      /* 1 = reactive XDP ML state machine (OFF -> ACTIVE -> DRAINING -> OFF) */
-    __u8  pad[2];
+    __u8  dump_features;  /* 1 = emit 64-pkt window features to feat_rb ringbuf */
+    __u8  passive;        /* 1 = run ML/telemetry without activating Retry/Drop */
+};
+
+struct eshield_feat_event {
+    __u64 ts_ns;
+    __u32 cpu;
+    __u32 pad;
+    __s64 f[21];
 };
 
 struct eshield_keys {
