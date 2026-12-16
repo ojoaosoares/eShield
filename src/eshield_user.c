@@ -326,13 +326,7 @@ int main(int argc, char **argv)
         }
 
         if (sec % 5 == 0)
-            if (rb) {
-        ring_buffer__poll(rb, 0);
-        ring_buffer__free(rb);
-    }
-    if (g_feat_csv)
-        fclose(g_feat_csv);
-    print_stats(bpf_map__fd(skel->maps.stats_map), cfg.on_demand);
+            print_stats(bpf_map__fd(skel->maps.stats_map), cfg.on_demand);
     }
 
     if (rb) {
