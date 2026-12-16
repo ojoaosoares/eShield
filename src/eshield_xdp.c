@@ -178,8 +178,12 @@ static __always_inline __u32 get_eff_state(const struct eshield_stats *st)
 {
     __u32 zero = 0;
     struct global_state *gs = bpf_map_lookup_elem(&global_state_map, &zero);
-    if (gs && gs->state > st->state)
-        return gs->state;
+    if (gs) {
+        if (gs->state == ESHIELD_STATE_ACTIVE)
+            return ESHIELD_STATE_ACTIVE;
+        if (st->state == ESHIELD_STATE_OFF && gs->state != ESHIELD_STATE_OFF)
+            return gs->state;
+    }
     return st->state;
 }
 
@@ -701,11 +705,6 @@ int eshield_quic_xdp(struct xdp_md *ctx)
     __u32 cur_epoch = (__u32)(now_ns >> ESHIELD_EPOCH_SHIFT);
 
     if (token_len == 0) {
-        /* In DRAINING, stop issuing new Retries so benign clients pay 0 RTT. */
-        if (cfg->on_demand && eff_state == ESHIELD_STATE_DRAINING) {
-            rc = XDP_PASS;
-            goto out_ml;
-        }
         struct eshield_retry_scratch *rs = bpf_map_lookup_elem(&retry_scratch_map, &zero);
         if (!rs) {
             rc = XDP_PASS;
