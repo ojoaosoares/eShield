@@ -17,7 +17,7 @@ H3_PORT=4433
 REPS="${REPS:-3}"
 DUR="${DUR:-15}"
 QUICHE_BIN="\$HOME/TurboRetry/server/receiver/quiche/quiche/target/release"
-SSH_OPTS="-o ConnectTimeout=20 -o ControlMaster=auto -o ControlPath=/tmp/eshield_ssh_%h -o ControlPersist=120"
+SSH_OPTS="-o ConnectTimeout=20 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o ControlMaster=auto -o ControlPath=/tmp/eshield_ssh_%h -o ControlPersist=120"
 
 if [ ! -f "$CSV" ]; then
   echo "exp,defense,model,attack,cores,rep,client_qps,p50_ms,p95_ms,atk_pps,cpu_pct,state,ml_evals,ml_avg_ns,retry_tx,token_valid,token_invalid,token_replay,short_dropped" > "$CSV"
@@ -119,19 +119,19 @@ run_point() {
   local atk_tmp
   atk_tmp=$(mktemp)
   if [ "$atk" != "none" ]; then
-    ssh $SSH_OPTS "jsoares@${ATTACKER}.utah.cloudlab.us" \
-      "cd ~/eShield && ./bin/flood_quic $SRV_IP $target_port $atk $DUR 32" > "$atk_tmp" &
+    (timeout $((DUR + 45)) ssh $SSH_OPTS "jsoares@${ATTACKER}.utah.cloudlab.us" \
+      "cd ~/eShield && ./bin/flood_quic $SRV_IP $target_port $atk $DUR 32" > "$atk_tmp" || true) &
   fi
 
   local cli_tmp
   cli_tmp=$(mktemp)
   for h in $CLIENTS; do
     if [ "$is_h3" -eq 1 ]; then
-      ssh $SSH_OPTS "jsoares@${h}.utah.cloudlab.us" \
-        "/tmp/h3_bench ${SRV_IP} ${target_port} ${DUR} 16 16" >> "$cli_tmp" &
+      (timeout $((DUR + 45)) ssh $SSH_OPTS "jsoares@${h}.utah.cloudlab.us" \
+        "/tmp/h3_bench ${SRV_IP} ${target_port} ${DUR} 16 16" >> "$cli_tmp" || true) &
     else
-      ssh $SSH_OPTS "jsoares@${h}.utah.cloudlab.us" \
-        "/tmp/doq_bench ${SRV_IP} ${target_port} ${DUR} 16 16" >> "$cli_tmp" &
+      (timeout $((DUR + 45)) ssh $SSH_OPTS "jsoares@${h}.utah.cloudlab.us" \
+        "/tmp/doq_bench ${SRV_IP} ${target_port} ${DUR} 16 16" >> "$cli_tmp" || true) &
     fi
   done
   wait
