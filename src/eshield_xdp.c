@@ -528,7 +528,7 @@ int eshield_ml_nn_tail(struct xdp_md *ctx)
 
 static __always_inline void reactive_ml_record(const struct eshield_config *cfg,
                                                struct eshield_stats *st,
-                                               __u64 now_ns, __u32 seg_len, __u32 meta)
+                                               __u32 seg_len, __u32 meta)
 {
     if (!cfg || !st || !cfg->on_demand)
         return;
@@ -538,7 +538,7 @@ static __always_inline void reactive_ml_record(const struct eshield_config *cfg,
     __u8 scid_len = (__u8)(meta & 0xffU);
 
     if (st->win_pkts == 0)
-        st->win_start_ns = now_ns;
+        st->win_start_ns = bpf_ktime_get_ns();
     st->win_pkts++;
 
     /* Sample 1 in 8 packets at high rate to avoid per-packet telemetry overhead. */
@@ -565,12 +565,12 @@ static __always_inline void reactive_ml_record(const struct eshield_config *cfg,
 static __always_inline void reactive_ml_step(struct xdp_md *ctx,
                                              const struct eshield_config *cfg,
                                              struct eshield_stats *st,
-                                             __u64 now_ns, __u32 seg_len, __u32 meta,
+                                             __u32 seg_len, __u32 meta,
                                              int rc)
 {
     if (!cfg || !st || !cfg->on_demand)
         return;
-    reactive_ml_record(cfg, st, now_ns, seg_len, meta);
+    reactive_ml_record(cfg, st, seg_len, meta);
     if (st->win_pkts >= ESHIELD_WIN_PKTS) {
         st->pending_rc = (__u32)rc;
         bpf_tail_call(ctx, &tail_progs, 0);
@@ -609,13 +609,12 @@ int eshield_quic_xdp(struct xdp_md *ctx)
     if ((void *)(quic + 1) > data_end)
         return XDP_DROP;
 
-    __u64 now_ns = bpf_ktime_get_ns();
     __u32 udp_len = (__u32)(data_end - (void *)quic);
 
     __u8 b0 = quic[0];
     if (!(b0 & 0x80U)) {
         int rc = handle_short_header(cfg, keys, st, quic, data_end);
-        reactive_ml_step(ctx, cfg, st, now_ns, udp_len, (1U << 16), rc);
+        reactive_ml_step(ctx, cfg, st, udp_len, (1U << 16), rc);
         return rc;
     }
 
@@ -637,33 +636,17 @@ int eshield_quic_xdp(struct xdp_md *ctx)
     if (dcid_len > ESHIELD_MAX_CID_LEN)
         return XDP_DROP;
 
-    __u8 *p = quic + 6;
-    __u8 odcid[ESHIELD_MAX_CID_LEN] = {};
-    #pragma unroll
-    for (int i = 0; i < ESHIELD_MAX_CID_LEN; i++) {
-        if (i < dcid_len) {
-            if ((void *)(p + 1) > data_end)
-                return XDP_DROP;
-            odcid[i] = *p++;
-        }
-    }
-
+    __u8 *odcid_ptr = quic + 6;
+    __u8 *p = odcid_ptr + dcid_len;
     if ((void *)(p + 1) > data_end)
         return XDP_DROP;
+
     __u8 scid_len = *p++;
     if (scid_len > ESHIELD_MAX_CID_LEN)
         return XDP_DROP;
 
-    __u8 client_scid[ESHIELD_MAX_CID_LEN] = {};
-    #pragma unroll
-    for (int i = 0; i < ESHIELD_MAX_CID_LEN; i++) {
-        if (i < scid_len) {
-            if ((void *)(p + 1) > data_end)
-                return XDP_DROP;
-            client_scid[i] = *p++;
-        }
-    }
-
+    __u8 *scid_ptr = p;
+    p += scid_len;
     if ((void *)(p + 1) > data_end)
         return XDP_DROP;
 
@@ -702,23 +685,24 @@ int eshield_quic_xdp(struct xdp_md *ctx)
         goto out_ml;
     }
 
-    __u32 cur_epoch = (__u32)(now_ns >> ESHIELD_EPOCH_SHIFT);
-
     if (token_len == 0) {
         struct eshield_retry_scratch *rs = bpf_map_lookup_elem(&retry_scratch_map, &zero);
         if (!rs) {
             rc = XDP_PASS;
             goto out_ml;
         }
-        rs->cur_epoch = cur_epoch;
+        rs->cur_epoch = (__u32)(bpf_ktime_get_ns() >> ESHIELD_EPOCH_SHIFT);
         rs->client_ip = client_ip;
         rs->odcid_len = dcid_len;
         rs->client_scid_len = scid_len;
-        __builtin_memcpy(rs->odcid, odcid, ESHIELD_MAX_CID_LEN);
-        __builtin_memcpy(rs->client_scid, client_scid, ESHIELD_MAX_CID_LEN);
+        #pragma unroll
+        for (int i = 0; i < ESHIELD_MAX_CID_LEN; i++) {
+            rs->odcid[i] = (i < dcid_len) ? odcid_ptr[i] : 0;
+            rs->client_scid[i] = (i < scid_len) ? scid_ptr[i] : 0;
+        }
         /* Record ML telemetry before tail-calling Retry TX; Retry TX tail will
          * chain into the ML tail program if the window completed. */
-        reactive_ml_record(cfg, st, now_ns, udp_len, ml_meta);
+        reactive_ml_record(cfg, st, udp_len, ml_meta);
         bpf_tail_call(ctx, &tail_progs, 1);
         return XDP_PASS;
     }
@@ -735,6 +719,7 @@ int eshield_quic_xdp(struct xdp_md *ctx)
         goto out_ml;
     }
 
+    __u32 cur_epoch = (__u32)(bpf_ktime_get_ns() >> ESHIELD_EPOCH_SHIFT);
     __u64 expected = 0;
     if (tok.epoch == cur_epoch) {
         expected = token_mac(keys->k0, keys->k1, &tok);
@@ -762,7 +747,7 @@ int eshield_quic_xdp(struct xdp_md *ctx)
     rc = XDP_PASS;
 
 out_ml:
-    reactive_ml_step(ctx, cfg, st, now_ns, udp_len, ml_meta, rc);
+    reactive_ml_step(ctx, cfg, st, udp_len, ml_meta, rc);
     return rc;
 }
 
